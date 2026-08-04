@@ -285,7 +285,11 @@ fn clear_screen_with_surface_background(stdout: &mut impl Write) -> io::Result<(
 fn set_surface_background(stdout: &mut impl Write) -> io::Result<()> {
     if let Color::Rgb(r, g, b) = SURFACE_BG {
         // surface 背景承担遮住终端原底色的布局职责，不能被 NO_COLOR 抑制。
-        write!(stdout, "\x1b[48;2;{r};{g};{b}m")?;
+        if terminal_supports_truecolor() {
+            write!(stdout, "\x1b[48;2;{r};{g};{b}m")?;
+        } else {
+            write!(stdout, "\x1b[48;5;{}m", rgb_to_ansi256(r, g, b))?;
+        }
     } else if let Some(bg) = to_crossterm_color(SURFACE_BG) {
         execute!(stdout, SetBackgroundColor(bg))?;
     }
@@ -500,6 +504,13 @@ fn apply_style(stdout: &mut impl Write, style: Style) -> io::Result<()> {
 }
 
 fn to_crossterm_color(color: Color) -> Option<CrosstermColor> {
+    to_crossterm_color_with_capability(color, terminal_supports_truecolor())
+}
+
+fn to_crossterm_color_with_capability(
+    color: Color,
+    supports_truecolor: bool,
+) -> Option<CrosstermColor> {
     match color {
         Color::Reset => Some(CrosstermColor::Reset),
         Color::Black => Some(CrosstermColor::Black),
@@ -518,9 +529,72 @@ fn to_crossterm_color(color: Color) -> Option<CrosstermColor> {
         Color::LightMagenta => Some(CrosstermColor::Magenta),
         Color::LightCyan => Some(CrosstermColor::Cyan),
         Color::White => Some(CrosstermColor::White),
-        Color::Rgb(r, g, b) => Some(CrosstermColor::Rgb { r, g, b }),
+        Color::Rgb(r, g, b) if supports_truecolor => Some(CrosstermColor::Rgb { r, g, b }),
+        Color::Rgb(r, g, b) => Some(CrosstermColor::AnsiValue(rgb_to_ansi256(r, g, b))),
         Color::Indexed(index) => Some(CrosstermColor::AnsiValue(index)),
     }
+}
+
+fn terminal_supports_truecolor() -> bool {
+    let advertised = std::env::var("COLORTERM")
+        .ok()
+        .map(|value| value.to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "truecolor" | "24bit"));
+    if advertised {
+        return true;
+    }
+
+    std::env::var("TERM")
+        .ok()
+        .map(|value| value.to_ascii_lowercase())
+        .is_some_and(|value| {
+            value.contains("direct") || value.contains("truecolor") || value.contains("24bit")
+        })
+}
+
+fn rgb_to_ansi256(red: u8, green: u8, blue: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+    let mut best_index = 16u8;
+    let mut best_distance = u32::MAX;
+    for (red_index, cube_red) in CUBE.iter().enumerate() {
+        for (green_index, cube_green) in CUBE.iter().enumerate() {
+            for (blue_index, cube_blue) in CUBE.iter().enumerate() {
+                let distance = color_distance(red, green, blue, *cube_red, *cube_green, *cube_blue);
+                if distance < best_distance {
+                    best_distance = distance;
+                    best_index = u8::try_from(16 + red_index * 36 + green_index * 6 + blue_index)
+                        .unwrap_or(231);
+                }
+            }
+        }
+    }
+
+    for gray_index in 0..24u8 {
+        let gray = 8 + gray_index * 10;
+        let distance = color_distance(red, green, blue, gray, gray, gray);
+        if distance < best_distance {
+            best_distance = distance;
+            best_index = 232 + gray_index;
+        }
+    }
+
+    best_index
+}
+
+fn color_distance(
+    red: u8,
+    green: u8,
+    blue: u8,
+    target_red: u8,
+    target_green: u8,
+    target_blue: u8,
+) -> u32 {
+    let red_delta = i32::from(red) - i32::from(target_red);
+    let green_delta = i32::from(green) - i32::from(target_green);
+    let blue_delta = i32::from(blue) - i32::from(target_blue);
+    u32::try_from(red_delta * red_delta + green_delta * green_delta + blue_delta * blue_delta)
+        .unwrap_or(u32::MAX)
 }
 
 fn clear_live_region(
@@ -843,7 +917,7 @@ mod tests {
     use std::io::{self, Write};
 
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use crossterm::style::Colored;
+    use crossterm::style::{Color as CrosstermColor, Colored};
     use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
     use crossterm::Command;
     use ratatui::style::{Color, Style};
@@ -852,9 +926,10 @@ mod tests {
     use super::{
         clear_screen_with_surface_background, coalesce_paste_burst, commit_frame,
         live_region_cursor_visual_row, live_region_visual_height, printed_line_width,
-        render_synchronized_frame, set_surface_background, terminal_safe_content,
-        tmux_should_enable_modify_other_keys_for, trailing_space_trimmed_spans,
-        visual_rows_for_width, write_line, DisableModifyOtherKeys, EnableModifyOtherKeys,
+        render_synchronized_frame, rgb_to_ansi256, set_surface_background, terminal_safe_content,
+        terminal_supports_truecolor, tmux_should_enable_modify_other_keys_for,
+        to_crossterm_color_with_capability, trailing_space_trimmed_spans, visual_rows_for_width,
+        write_line, DisableModifyOtherKeys, EnableModifyOtherKeys,
     };
     use crate::session_tui::theme::{DIFF_ADDED_BG, DIFF_REMOVED_BG};
 
@@ -964,8 +1039,13 @@ mod tests {
         clear_screen_with_surface_background(&mut output).unwrap();
 
         let ansi = String::from_utf8(output).unwrap();
+        let expected_background = if terminal_supports_truecolor() {
+            "\x1b[48;2;250;248;242m".to_string()
+        } else {
+            format!("\x1b[48;5;{}m", rgb_to_ansi256(250, 248, 242))
+        };
         let background = ansi
-            .find("\x1b[48;2;250;248;242m")
+            .find(&expected_background)
             .expect("Clear should set ACN surface background first");
         let clear = ansi.find("\x1b[2J").expect("Clear should erase screen");
         assert!(background < clear);
@@ -973,20 +1053,47 @@ mod tests {
     }
 
     #[test]
-    fn surface_background_command_uses_theme_rgb_even_when_no_color_is_set() {
+    fn surface_background_command_uses_terminal_compatible_color() {
         let mut output = Vec::new();
 
         set_surface_background(&mut output).unwrap();
 
-        assert_eq!(String::from_utf8(output).unwrap(), "\x1b[48;2;250;248;242m");
+        let expected = if terminal_supports_truecolor() {
+            "\x1b[48;2;250;248;242m".to_string()
+        } else {
+            format!("\x1b[48;5;{}m", rgb_to_ansi256(250, 248, 242))
+        };
+        assert_eq!(String::from_utf8(output).unwrap(), expected);
+    }
+
+    #[test]
+    fn rgb_colors_downgrade_to_indexed_colors_without_truecolor_support() {
+        let color = Color::Rgb(226, 224, 219);
+
+        assert_eq!(
+            to_crossterm_color_with_capability(color, false),
+            Some(CrosstermColor::AnsiValue(rgb_to_ansi256(226, 224, 219)))
+        );
+        assert_eq!(
+            to_crossterm_color_with_capability(color, true),
+            Some(CrosstermColor::Rgb {
+                r: 226,
+                g: 224,
+                b: 219,
+            })
+        );
+    }
+
+    #[test]
+    fn rgb_palette_conversion_uses_standard_xterm_entries() {
+        assert_eq!(rgb_to_ansi256(0, 0, 0), 16);
+        assert_eq!(rgb_to_ansi256(255, 255, 255), 231);
+        assert_eq!(rgb_to_ansi256(128, 128, 128), 244);
     }
 
     #[test]
     fn changed_line_renderer_honors_color_policy_before_full_line_clear() {
-        for (background, ansi_background) in [
-            (DIFF_ADDED_BG, "\x1b[48;2;225;242;228m"),
-            (DIFF_REMOVED_BG, "\x1b[48;2;249;228;225m"),
-        ] {
+        for background in [DIFF_ADDED_BG, DIFF_REMOVED_BG] {
             let line = Line::from(Span::raw("+ changed")).style(Style::default().bg(background));
             let mut output = Vec::new();
 
@@ -995,14 +1102,25 @@ mod tests {
             let ansi = String::from_utf8(output).unwrap();
             let clear_at = ansi.find("\x1b[2K").expect("Diff 行应清除整条物理行");
             if Colored::ansi_color_disabled_memoized() {
-                assert!(!ansi.contains(ansi_background));
+                let expected_surface = if terminal_supports_truecolor() {
+                    "\x1b[48;2;250;248;242m".to_string()
+                } else {
+                    format!("\x1b[48;5;{}m", rgb_to_ansi256(250, 248, 242))
+                };
                 let surface_at = ansi
-                    .find("\x1b[48;2;250;248;242m")
+                    .find(&expected_surface)
                     .expect("无色模式下 diff 行应回退到 surface 背景");
                 assert!(surface_at < clear_at);
             } else {
+                let ansi_background = match background {
+                    Color::Rgb(r, g, b) if terminal_supports_truecolor() => {
+                        format!("\x1b[48;2;{r};{g};{b}m")
+                    }
+                    Color::Rgb(r, g, b) => format!("\x1b[48;5;{}m", rgb_to_ansi256(r, g, b)),
+                    _ => unreachable!("diff test colors are RGB"),
+                };
                 let background_at = ansi
-                    .find(ansi_background)
+                    .find(&ansi_background)
                     .expect("彩色模式下 diff 行应设置语义背景色");
                 assert!(background_at < clear_at);
             }
