@@ -283,17 +283,7 @@ fn clear_screen_with_surface_background(stdout: &mut impl Write) -> io::Result<(
 }
 
 fn set_surface_background(stdout: &mut impl Write) -> io::Result<()> {
-    if let Color::Rgb(r, g, b) = SURFACE_BG {
-        // surface 背景承担遮住终端原底色的布局职责，不能被 NO_COLOR 抑制。
-        if terminal_supports_truecolor() {
-            write!(stdout, "\x1b[48;2;{r};{g};{b}m")?;
-        } else {
-            write!(stdout, "\x1b[48;5;{}m", rgb_to_ansi256(r, g, b))?;
-        }
-    } else if let Some(bg) = to_crossterm_color(SURFACE_BG) {
-        execute!(stdout, SetBackgroundColor(bg))?;
-    }
-    Ok(())
+    write!(stdout, "\x1b[49m")
 }
 
 fn write_live_region_in_place(
@@ -1033,37 +1023,27 @@ mod tests {
     }
 
     #[test]
-    fn surface_background_is_set_before_clearing_screen() {
+    fn surface_background_resets_to_terminal_default_before_clearing_screen() {
         let mut output = Vec::new();
 
         clear_screen_with_surface_background(&mut output).unwrap();
 
         let ansi = String::from_utf8(output).unwrap();
-        let expected_background = if terminal_supports_truecolor() {
-            "\x1b[48;2;250;248;242m".to_string()
-        } else {
-            format!("\x1b[48;5;{}m", rgb_to_ansi256(250, 248, 242))
-        };
         let background = ansi
-            .find(&expected_background)
-            .expect("Clear should set ACN surface background first");
+            .find("\x1b[49m")
+            .expect("Clear should reset to the terminal default background first");
         let clear = ansi.find("\x1b[2J").expect("Clear should erase screen");
         assert!(background < clear);
         assert!(ansi.contains("\x1b[3J"));
     }
 
     #[test]
-    fn surface_background_command_uses_terminal_compatible_color() {
+    fn surface_background_command_resets_to_terminal_default() {
         let mut output = Vec::new();
 
         set_surface_background(&mut output).unwrap();
 
-        let expected = if terminal_supports_truecolor() {
-            "\x1b[48;2;250;248;242m".to_string()
-        } else {
-            format!("\x1b[48;5;{}m", rgb_to_ansi256(250, 248, 242))
-        };
-        assert_eq!(String::from_utf8(output).unwrap(), expected);
+        assert_eq!(String::from_utf8(output).unwrap(), "\x1b[49m");
     }
 
     #[test]
@@ -1102,14 +1082,9 @@ mod tests {
             let ansi = String::from_utf8(output).unwrap();
             let clear_at = ansi.find("\x1b[2K").expect("Diff 行应清除整条物理行");
             if Colored::ansi_color_disabled_memoized() {
-                let expected_surface = if terminal_supports_truecolor() {
-                    "\x1b[48;2;250;248;242m".to_string()
-                } else {
-                    format!("\x1b[48;5;{}m", rgb_to_ansi256(250, 248, 242))
-                };
                 let surface_at = ansi
-                    .find(&expected_surface)
-                    .expect("无色模式下 diff 行应回退到 surface 背景");
+                    .find("\x1b[49m")
+                    .expect("无色模式下 diff 行应回退到终端默认背景");
                 assert!(surface_at < clear_at);
             } else {
                 let ansi_background = match background {

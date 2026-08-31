@@ -1,19 +1,19 @@
 //! TUI 视觉主题。
 //!
-//! 集中维护 ACN TUI 的浅色 surface、弱化文字与品牌强调色。
-//! 渲染层通过这些 helper 给每行补齐背景色，避免主题色散落在各组件中。
+//! 集中维护 ACN TUI 的终端默认背景、弱化文字与品牌强调色。
+//! 渲染层通过这些 helper 给每行补齐默认背景状态，避免主题色散落在各组件中。
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 
-pub(super) const SURFACE_BG: Color = Color::Rgb(250, 248, 242);
+pub(super) const SURFACE_BG: Color = Color::Reset;
 pub(super) const SURFACE_FG: Color = Color::Rgb(35, 35, 33);
 pub(super) const KEY_FG: Color = Color::Rgb(72, 68, 64);
 pub(super) const MUTED_FG: Color = Color::Rgb(101, 96, 91);
 pub(super) const BORDER_FG: Color = Color::Rgb(206, 122, 88);
 pub(super) const BLUE_FG: Color = Color::Rgb(53, 113, 177);
 pub(super) const CODE_CONTENT_FG: Color = Color::Rgb(126, 70, 32);
-/// 新增行使用低饱和绿底，保证浅色 surface 上醒目但不刺眼。
+/// 新增行使用低饱和绿底，与终端默认背景形成语义区分。
 pub(super) const DIFF_ADDED_BG: Color = Color::Rgb(225, 242, 228);
 /// 深绿前景避免依赖终端 ANSI palette，在 macOS 浅色主题上保持稳定对比度。
 pub(super) const DIFF_ADDED_FG: Color = Color::Rgb(30, 96, 49);
