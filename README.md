@@ -112,7 +112,7 @@ brew update
 brew upgrade nonconvex-tech/tap/acn
 ```
 
-如果之前已通过旧 tap 安装，请先运行 `brew update`，让 Homebrew 处理仓库重定向。
+如果之前通过旧 tap 安装，直接用旧 tap 名称升级，可能在迁移完成后仍报找不到 Formula。请先运行 `brew update`，再用上面的新命令升级，无需重装。
 
 需要从源码构建时：
 

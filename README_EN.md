@@ -112,7 +112,7 @@ brew update
 brew upgrade nonconvex-tech/tap/acn
 ```
 
-If you installed ACN from the previous tap, run `brew update` first so Homebrew can follow the repository redirect.
+If you installed ACN from the old tap, upgrading by its old name can report “formula not found” even after the tap has moved. Run `brew update` first, then use the upgrade command above. No reinstall is needed.
 
 To build from source instead:
 
