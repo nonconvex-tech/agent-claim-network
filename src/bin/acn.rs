@@ -216,10 +216,10 @@ fn update_usage() -> &'static str {
     "用法:
   acn update [--url <git-url>] [--branch <branch>] [--config <path>]
 
-默认从 https://github.com/FTShare-Lab/agent-claim-network.git 更新当前 Cargo 安装的三个 ACN 可执行文件。
+默认从 https://github.com/nonconvex-tech/agent-claim-network.git 更新当前 Cargo 安装的三个 ACN 可执行文件。
 可用 --url 临时指定其他可信的 ACN Git 仓库。branch 必须是远端现存分支；默认 main。
 更新使用仓库 rust-toolchain.toml 指定的 Rust toolchain，并在安装前停止当前配置下的旧 supervisor。
-Homebrew 安装不由此命令修改，请使用 brew upgrade acn；新版 ACN 首次运行时会接管旧 supervisor。
+Homebrew 安装不由此命令修改，请使用 brew upgrade nonconvex-tech/tap/acn；新版 ACN 首次运行时会接管旧 supervisor。
 
 选项:
   --url <git-url>    指定其他可信的 ACN Git 仓库；默认使用上述仓库
@@ -1780,7 +1780,7 @@ Session 维护命令:
   acn session cleanup --apply 删除可清理的旧 Closed sessions，并清理 search index
 
 更新命令:
-  acn update                                      更新 Cargo 安装；Homebrew 安装请用 brew upgrade acn
+  acn update                                      更新 Cargo 安装；Homebrew 安装请用 brew upgrade nonconvex-tech/tap/acn
   acn update --branch <branch>                    从默认仓库的指定远端 branch 更新
   acn update --url <git-url>                      临时改用其他可信的 ACN Git 仓库
   acn update --config <path>                      使用指定配置定位并停止 supervisor

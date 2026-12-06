@@ -3016,7 +3016,7 @@
                 <p>更详细的使用方法参考 <code>docs/user_guide.md</code>。</p>
                 <ol class="setup-list">
                   <li><b>01</b><span><strong>配置环境变量</strong>把 <code>ACN_LLM_API_KEY</code> 加入 shell 环境；Web Search 使用独立的 <code>GLM_API_KEY</code>。</span></li>
-                  <li><b>02</b><span><strong>安装 ACN</strong>运行 <code>brew install FTShare-Lab/tap/acn</code>，安装 <code>acn</code>、<code>acn-router</code>、<code>acn-maintainer</code> 和 Maintainer Workbench；之后即可通过 <code>acn</code> 在任意目录启动。</span></li>
+                  <li><b>02</b><span><strong>安装 ACN</strong>运行 <code>brew install nonconvex-tech/tap/acn</code>，安装 <code>acn</code>、<code>acn-router</code>、<code>acn-maintainer</code> 和 Maintainer Workbench；之后即可通过 <code>acn</code> 在任意目录启动。</span></li>
                   <li><b>03</b><span><strong>生成默认配置</strong>首次运行 <code>acn</code> 只创建 <code>~/.acn/config.toml</code>，随后因 <code>agent_id</code> 为空退出；这是预期的初始化流程。</span></li>
                   <li><b>04</b><span><strong>填写身份与模型</strong>写入唯一的 <code>agent_id</code>，以及同一 LLM 服务的协议、base URL、模型名和 key 环境变量。需要团队协作时，成对填写 Maintainer / Router 地址；都留空则为单人模式。</span></li>
                   <li><b>05</b><span><strong>写个人说明</strong>再次启动后编辑 <code>~/.acn/&lt;upstream&gt;/ACN.md</code>，放入希望新 Session 长期遵守的项目约定和协作方式。</span></li>
@@ -3026,7 +3026,7 @@
               <div class="panel code-panel quickstart-code">
                 <div class="code-head"><span>daily commands</span><span>shell</span></div>
                 <pre><code># 安装 ACN
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 
 # 追加环境变量到 ~/.zshrc，执行前替换 LLM key
 cat &gt;&gt; ~/.zshrc &lt;&lt;'EOF'

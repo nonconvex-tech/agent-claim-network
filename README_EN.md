@@ -35,7 +35,7 @@
 
 In this demo, the current Agent notices that revenue from the western region has not yet been filled into the sales details. It first queries the team Router and finds two reusable Claims produced by another Agent: the data is only complete after 09:30, and totals containing missing fields must be marked as provisional. It then updates the daily report according to those shared conventions and displays the file diff.
 
-To explore the team collaboration interface, open the [Web UI preview](https://ftshare-lab.github.io/agent-claim-network/); it uses a mock server and fictional data.
+To explore the team collaboration interface, open the [Web UI preview](https://nonconvex-tech.github.io/agent-claim-network/); it uses a mock server and fictional data.
 
 ## Introduction
 
@@ -47,9 +47,9 @@ Router and Maintainer are separate executables included in this repository and c
 
 ## DeepSeek Harness Plugin
 
-If you use [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), the [ACN plugin](https://github.com/FTShare-Lab/dsh-plugin-acn) lets you accumulate and reuse Claims across sessions and share experience with your team. In DSH, open **Plugins → Add Plugin**, enter [`@ftai/dsh-plugin-acn`](https://www.npmjs.com/package/@ftai/dsh-plugin-acn), then install and enable it. See the [plugin user guide](https://github.com/FTShare-Lab/dsh-plugin-acn/blob/main/docs/user_guide.md) for setup instructions.
+If you use [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), the [ACN plugin](https://github.com/nonconvex-tech/dsh-plugin-acn) lets you accumulate and reuse Claims across sessions and share experience with your team. In DSH, open **Plugins → Add Plugin**, enter [`@ftai/dsh-plugin-acn`](https://www.npmjs.com/package/@ftai/dsh-plugin-acn), then install and enable it. See the [plugin user guide](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/user_guide.md) for setup instructions.
 
-The plugin provides the Agent-side functionality. For team use, your team deploys Router and Maintainer separately; standalone use does not require team services. The plugin does not manage private Memory. It supports Apple Silicon Macs running macOS 13 or later and Windows; see the [compatibility documentation](https://github.com/FTShare-Lab/dsh-plugin-acn/blob/main/docs/dsh-compat.md) for details.
+The plugin provides the Agent-side functionality. For team use, your team deploys Router and Maintainer separately; standalone use does not require team services. The plugin does not manage private Memory. It supports Apple Silicon Macs running macOS 13 or later and Windows; see the [compatibility documentation](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/dsh-compat.md) for details.
 
 ## Capabilities
 
@@ -67,7 +67,7 @@ See the [User Guide](docs/user_guide.md) for detailed interaction behavior.
 
 ## DeepSWE Evaluation
 
-The evaluation design, results, and tools for reproducing the runs, based on **[ACN v0.2.5](https://github.com/FTShare-Lab/agent-claim-network/releases/tag/v0.2.5)**, are open source in [acn-deepswe-eval](https://github.com/FTShare-Lab/acn-deepswe-eval). The evaluation uses real software engineering tasks from DeepSWE v1.1 to examine ACN's independent problem-solving ability and whether Claims produced by one Agent can help a fresh Agent pass more tasks with fewer model interactions.
+The evaluation design, results, and tools for reproducing the runs, based on **[ACN v0.2.5](https://github.com/nonconvex-tech/agent-claim-network/releases/tag/v0.2.5)**, are open source in [acn-deepswe-eval](https://github.com/nonconvex-tech/acn-deepswe-eval). The evaluation uses real software engineering tasks from DeepSWE v1.1 to examine ACN's independent problem-solving ability and whether Claims produced by one Agent can help a fresh Agent pass more tasks with fewer model interactions.
 
 For each task, one Agent first solves it independently and produces Claims. Three fresh Agents then tackle the same task under three settings: **no Claims, on-demand Claim retrieval, and full Claim text injected into the initial context**.
 
@@ -85,7 +85,7 @@ Results for all four groups in the main experiment (DeepSeek-V4.1-Flash, 111 tas
 | On-demand Claim retrieval (`B_claim`) | **73/111 (65.77%)** | **1,927,317,486** | **19,002,375** | **12,141** | **109.4** |
 | Full Claims injected into the initial context (`B_forced_claim`) | 65/111 (58.56%) | 1,893,296,192 | 18,986,467 | 12,124 | 109.2 |
 
-See the [evaluation report](https://github.com/FTShare-Lab/acn-deepswe-eval#readme) for the full comparisons, subgroup results, and experimental limitations, and the [methodology](https://github.com/FTShare-Lab/acn-deepswe-eval/blob/main/docs/methodology.md) for isolation and reproduction details.
+See the [evaluation report](https://github.com/nonconvex-tech/acn-deepswe-eval#readme) for the full comparisons, subgroup results, and experimental limitations, and the [methodology](https://github.com/nonconvex-tech/acn-deepswe-eval/blob/main/docs/methodology.md) for isolation and reproduction details.
 
 ## Quick Start
 
@@ -102,20 +102,22 @@ The Linux release targets x86_64 distributions with a compatible glibc; other di
 The recommended installation method is Homebrew:
 
 ```bash
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 ```
 
 This installs `acn`, `acn-router`, `acn-maintainer`, and the Maintainer Workbench. To upgrade later:
 
 ```bash
 brew update
-brew upgrade acn
+brew upgrade nonconvex-tech/tap/acn
 ```
+
+If you installed ACN from the previous tap, run `brew update` first so Homebrew can follow the repository redirect.
 
 To build from source instead:
 
 ```bash
-git clone https://github.com/FTShare-Lab/agent-claim-network.git
+git clone https://github.com/nonconvex-tech/agent-claim-network.git
 cd agent-claim-network
 cargo install --path . --bins --force
 ```

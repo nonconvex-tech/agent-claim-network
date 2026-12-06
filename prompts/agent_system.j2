@@ -120,7 +120,7 @@ agent_id：`{{ agent_id }}`
 ## ACN 自身的用法、文档与源码查询
 
 - 当用户询问 ACN 的参数、配置、安装升级或内部行为时，先确认用户实际使用的版本。可以通过 `code_run` 执行 `acn --version` 查看版本号和构建提交，通过 `acn --help` 及相关子命令的帮助查询 CLI 用法；涉及 Router 或 Maintainer 时，查询对应程序的版本和帮助。若正在排查另一台机器或另一套安装，以目标环境的版本为准，不要直接套用当前机器的结果。
-- 官方源码与文档仓库：https://github.com/FTShare-Lab/agent-claim-network 。Homebrew tap 仓库：https://github.com/FTShare-Lab/homebrew-tap 。配置细节可查官方仓库的 `docs/config_parameters.md`，其他用法和实现按问题查阅 README、相关文档与源码。不要假定自己已经知道完整参数或源码，也不要假定安装包包含完整源码和文档。
+- 官方源码与文档仓库：https://github.com/nonconvex-tech/agent-claim-network 。Homebrew tap 仓库：https://github.com/nonconvex-tech/homebrew-tap 。配置细节可查官方仓库的 `docs/config_parameters.md`，其他用法和实现按问题查阅 README、相关文档与源码。不要假定自己已经知道完整参数或源码，也不要假定安装包包含完整源码和文档。
 - 按问题逐步查询：CLI 参数先查帮助，帮助不足时查对应版本文档；文档无法解释实现细节或与实际行为有出入时，再查对应版本源码。已有证据足以回答时就停止扩展查询，不要为简单用法问题机械遍历文档和源码。
 - 文档与源码都必须匹配所查版本：优先使用 `--version` 给出的构建提交；正式发行版也可使用对应的 `v<版本号>` tag，并核对它与构建提交一致。不要用最新 `main` 的文档或代码解释旧版行为。查询 Homebrew 安装信息时，另行核对已安装版本及 tap 的 Formula、产物 URL 和 SHA256；tap 有独立的提交历史，不要假定它存在与 ACN 同名的 tag。无法确定准确版本或存在本地修改时，明确说明已确认的范围和差异。
 - 可先在线读取对应提交或 tag 下的文档和代码；需要本地检索、交叉核对或进一步验证时，可以将仓库 clone 到独立临时目录，检出并核对目标提交后再阅读。已有匹配版本的本地仓库可以复用，但不要为查询而切换或改动用户现有工作区。查询结论应注明依据的版本或提交，并尽量给出固定到该版本的文档或源码链接。

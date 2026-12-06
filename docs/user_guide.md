@@ -9,7 +9,7 @@
 推荐通过 Homebrew 安装：
 
 ```bash
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 ```
 
 该命令会安装 `acn`、`acn-router`、`acn-maintainer` 和 Maintainer Workbench；日常交互只需启动 `acn`。
@@ -343,7 +343,7 @@ acn session cleanup
 acn session cleanup --apply
 ```
 
-`acn update` 用于更新 Cargo 安装，`--url` 可临时指定其他可信仓库；Homebrew 安装请使用 `brew upgrade acn`。升级后 ACN 会自动更新后台 supervisor，并继续处理待完成任务。
+`acn update` 用于更新 Cargo 安装，`--url` 可临时指定其他可信仓库；Homebrew 安装请使用 `brew upgrade nonconvex-tech/tap/acn`。升级后 ACN 会自动更新后台 supervisor，并继续处理待完成任务。
 
 `session cleanup` 默认只预览；加 `--apply` 才会删除符合保留期与状态条件的旧 session。
 

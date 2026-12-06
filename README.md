@@ -35,7 +35,7 @@
 
 这段演示中，当前 Agent 发现销售明细里的西部收入尚未回填，先通过团队检索服务 Router 找到另一位 Agent 已沉淀的两条可复用判断（Claim）：数据在 09:30 后才完整，缺失字段的合计必须标为“暂定”；随后按这些团队口径修改日报，并把文件 diff 展示出来。
 
-如需浏览团队协作界面，可查看 [Web 界面预览](https://ftshare-lab.github.io/agent-claim-network/)；页面使用模拟服务端和虚构数据。
+如需浏览团队协作界面，可查看 [Web 界面预览](https://nonconvex-tech.github.io/agent-claim-network/)；页面使用模拟服务端和虚构数据。
 
 ## 简介
 
@@ -47,9 +47,9 @@
 
 ## DeepSeek Harness 插件
 
-如果你使用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)，可以通过 [ACN 插件](https://github.com/FTShare-Lab/dsh-plugin-acn)在会话中积累和复用 Claim，并接入团队分享经验。在 DSH 的「插件 → 添加插件」中填写 [`@ftai/dsh-plugin-acn`](https://www.npmjs.com/package/@ftai/dsh-plugin-acn)，安装并启用即可；配置步骤见[插件使用指南](https://github.com/FTShare-Lab/dsh-plugin-acn/blob/main/docs/user_guide.md)。
+如果你使用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)，可以通过 [ACN 插件](https://github.com/nonconvex-tech/dsh-plugin-acn)在会话中积累和复用 Claim，并接入团队分享经验。在 DSH 的「插件 → 添加插件」中填写 [`@ftai/dsh-plugin-acn`](https://www.npmjs.com/package/@ftai/dsh-plugin-acn)，安装并启用即可；配置步骤见[插件使用指南](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/user_guide.md)。
 
-插件提供 Agent 端功能。团队使用时，Router 和 Maintainer 仍需由团队自行部署；单人使用无需部署团队服务。插件不管理私有 Memory，支持 Apple Silicon Mac（macOS 13 及以上）和 Windows，具体兼容范围见[插件文档](https://github.com/FTShare-Lab/dsh-plugin-acn/blob/main/docs/dsh-compat.md)。
+插件提供 Agent 端功能。团队使用时，Router 和 Maintainer 仍需由团队自行部署；单人使用无需部署团队服务。插件不管理私有 Memory，支持 Apple Silicon Mac（macOS 13 及以上）和 Windows，具体兼容范围见[插件文档](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/dsh-compat.md)。
 
 ## 能干什么
 
@@ -67,7 +67,7 @@
 
 ## DeepSWE 评测
 
-基于 **[ACN v0.2.5](https://github.com/FTShare-Lab/agent-claim-network/releases/tag/v0.2.5)** 的评测设计、结果和复跑工具已在 [acn-deepswe-eval](https://github.com/FTShare-Lab/acn-deepswe-eval) 开源。评测使用 DeepSWE v1.1 的真实软件工程任务，考察 ACN 的独立解题能力，以及一个 Agent 沉淀的 Claim 能否帮助另一个全新 Agent 提高通过率、减少模型交互。
+基于 **[ACN v0.2.5](https://github.com/nonconvex-tech/agent-claim-network/releases/tag/v0.2.5)** 的评测设计、结果和复跑工具已在 [acn-deepswe-eval](https://github.com/nonconvex-tech/acn-deepswe-eval) 开源。评测使用 DeepSWE v1.1 的真实软件工程任务，考察 ACN 的独立解题能力，以及一个 Agent 沉淀的 Claim 能否帮助另一个全新 Agent 提高通过率、减少模型交互。
 
 每道题先由一个 Agent 独立解题并产出 Claim，再让三个全新 Agent 在同一道题上分别使用**无 Claim、按需检索 Claim、首轮注入 Claim 全文**三种设置。
 
@@ -85,7 +85,7 @@
 | 按需检索 Claim（`B_claim`） | **73/111（65.77%）** | **1,927,317,486** | **19,002,375** | **12,141** | **109.4** |
 | 首轮注入 Claim 全文（`B_forced_claim`） | 65/111（58.56%） | 1,893,296,192 | 18,986,467 | 12,124 | 109.2 |
 
-完整对照、分层结果与实验限制见[评测报告](https://github.com/FTShare-Lab/acn-deepswe-eval#readme)，隔离与复跑设计见[评测方法](https://github.com/FTShare-Lab/acn-deepswe-eval/blob/main/docs/methodology.md)。
+完整对照、分层结果与实验限制见[评测报告](https://github.com/nonconvex-tech/acn-deepswe-eval#readme)，隔离与复跑设计见[评测方法](https://github.com/nonconvex-tech/acn-deepswe-eval/blob/main/docs/methodology.md)。
 
 ## 快速开始
 
@@ -102,20 +102,22 @@ Linux Release 面向使用兼容 glibc 的 x86_64 发行版，其他发行版尚
 推荐通过 Homebrew 安装：
 
 ```bash
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 ```
 
 该命令会安装 `acn`、`acn-router`、`acn-maintainer` 和 Maintainer Workbench。后续升级使用：
 
 ```bash
 brew update
-brew upgrade acn
+brew upgrade nonconvex-tech/tap/acn
 ```
+
+如果之前已通过旧 tap 安装，请先运行 `brew update`，让 Homebrew 处理仓库重定向。
 
 需要从源码构建时：
 
 ```bash
-git clone https://github.com/FTShare-Lab/agent-claim-network.git
+git clone https://github.com/nonconvex-tech/agent-claim-network.git
 cd agent-claim-network
 cargo install --path . --bins --force
 ```
