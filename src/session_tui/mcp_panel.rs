@@ -23,7 +23,7 @@ use crate::mcp::tool::tool_catalog;
 
 use super::runtime::McpOperationOutcome;
 use super::theme::{accent_style, blue_style, muted_style, surface_style};
-use super::wrapping::hard_wrap_styled_lines;
+use super::wrapping::{fit_spans_to_width, hard_wrap_styled_lines, truncate_width};
 
 const TOOL_NAME_COL: usize = 28;
 const TOOL_STATUS_COL: usize = 13;
@@ -1124,30 +1124,6 @@ fn server_table_header(width: u16) -> Line<'static> {
     )
 }
 
-fn fit_spans_to_width(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
-    let max_width = usize::from(width.max(1));
-    let mut used = 0usize;
-    let mut fitted = Vec::new();
-    for span in spans {
-        let content = span.content.as_ref();
-        let span_width = UnicodeWidthStr::width(content);
-        if used.saturating_add(span_width) <= max_width {
-            used = used.saturating_add(span_width);
-            fitted.push(span);
-            continue;
-        }
-        let remaining = max_width.saturating_sub(used);
-        if remaining > 0 {
-            fitted.push(Span::styled(
-                truncate_width(content, u16::try_from(remaining).unwrap_or(u16::MAX)),
-                span.style,
-            ));
-        }
-        break;
-    }
-    Line::from(fitted)
-}
-
 fn tool_table_layout(width: u16) -> ToolTableLayout {
     let total = usize::from(width.max(1));
     if total < 24 {
@@ -1353,9 +1329,6 @@ fn exposure_reason(exposure: &McpToolExposure) -> Option<&'static str> {
             reason: McpToolFilterReason::NotInEnabledTools,
         } => Some("not_in_enabled_tools"),
         McpToolExposure::Unsupported {
-            reason: McpToolUnsupportedReason::TaskRequired,
-        } => Some("task_required"),
-        McpToolExposure::Unsupported {
             reason: McpToolUnsupportedReason::InvalidSchema,
         } => Some("invalid_schema"),
     }
@@ -1490,28 +1463,6 @@ fn redacted_keys<'a>(keys: Option<impl Iterator<Item = &'a String>>) -> String {
     }
 }
 
-fn truncate_width(text: &str, width: u16) -> String {
-    let width = usize::from(width.max(1));
-    if UnicodeWidthStr::width(text) <= width {
-        return text.to_string();
-    }
-    if width <= 1 {
-        return "…".into();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let next = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used.saturating_add(next) >= width {
-            break;
-        }
-        out.push(ch);
-        used = used.saturating_add(next);
-    }
-    out.push('…');
-    out
-}
-
 fn pad_width(text: &str, width: usize) -> String {
     let mut out = truncate_width(text, u16::try_from(width).unwrap_or(u16::MAX));
     let used = UnicodeWidthStr::width(out.as_str());
@@ -1523,7 +1474,6 @@ fn pad_width(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::sync::Arc;
 
     use crossterm::event::{KeyEvent, KeyModifiers};
@@ -2084,9 +2034,9 @@ mod tests {
                     },
                 ),
                 tool(
-                    "long_task",
+                    "invalid_schema",
                     McpToolExposure::Unsupported {
-                        reason: McpToolUnsupportedReason::TaskRequired,
+                        reason: McpToolUnsupportedReason::InvalidSchema,
                     },
                 ),
             ],
@@ -2097,6 +2047,7 @@ mod tests {
         };
         McpRuntimeState {
             servers: std::collections::BTreeMap::from([("pal".into(), server)]),
+            generations: std::collections::BTreeMap::from([("pal".into(), 1)]),
             startup_error: None,
             workspace_root: Some(PathBuf::from("/workspace/acn")),
         }
@@ -2108,22 +2059,16 @@ mod tests {
             title: None,
             description: Some("test tool".into()),
             exposure,
-            raw_tool: Tool {
-                name: Cow::Borrowed(name),
-                title: None,
-                description: Some(Cow::Borrowed("test tool")),
-                input_schema: Arc::new(
+            raw_tool: Tool::new(
+                name,
+                "test tool",
+                Arc::new(
                     json!({"type": "object", "properties": {"q": {"type": "string"}}})
                         .as_object()
                         .cloned()
                         .unwrap_or_default(),
                 ),
-                output_schema: None,
-                annotations: None,
-                execution: None,
-                icons: None,
-                meta: None,
-            },
+            ),
         }
     }
 

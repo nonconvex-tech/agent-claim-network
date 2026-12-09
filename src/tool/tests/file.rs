@@ -26,8 +26,42 @@ async fn file_read_reads_relative_file_with_line_numbers() {
 
     assert_eq!(result.outcome, ToolExecutionOutcome::Completed);
     assert_eq!(result.output["path"], "note.txt");
-    assert_eq!(result.output["content"], "2|beta");
+    assert_eq!(result.output["content"], "2|beta\n");
     assert_eq!(result.output["truncated"], false);
+}
+
+#[tokio::test]
+async fn file_read_default_count_does_not_cap_explicit_larger_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = (1..=2_501)
+        .map(|line| format!("line-{line}\n"))
+        .collect::<String>();
+    tokio::fs::write(dir.path().join("many.txt"), content)
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+
+    let default_page = registry
+        .dispatch(
+            "file_read",
+            json!({"path": "many.txt", "show_linenos": false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_page.output["page"]["returned_end"], 2_000);
+    assert_eq!(default_page.output["page"]["next_start"], 2_001);
+    assert_eq!(default_page.output["page"]["stop_reason"], "count");
+
+    let explicit_page = registry
+        .dispatch(
+            "file_read",
+            json!({"path": "many.txt", "count": 2_501, "show_linenos": false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_page.output["page"]["returned_end"], 2_501);
+    assert_eq!(explicit_page.output["page"]["reaches_eof"], true);
+    assert_eq!(explicit_page.output["page"]["stop_reason"], "eof");
 }
 
 #[tokio::test]
@@ -52,8 +86,154 @@ async fn file_read_supports_keyword_window_without_line_numbers() {
         .unwrap();
 
     assert_eq!(result.output["path"], "note.txt");
-    assert_eq!(result.output["content"], "beta\ncharlie");
+    assert_eq!(result.output["content"], "beta\ncharlie\n");
     assert_eq!(result.output["truncated"], false);
+}
+
+#[tokio::test]
+async fn keyword_window_long_line_gap_is_business_failure_and_does_not_authorize_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    let original = format!("a\n{}\nneedle\n", "x".repeat(512));
+    tokio::fs::write(&path, &original).await.unwrap();
+    let mut config = test_tool_config(dir.path());
+    config.file_read_max_chars = 32;
+    let registry = ToolRegistry::new(&config).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+
+    let read = registry
+        .dispatch_with_context(
+            "file_read",
+            json!({
+                "path": "note.txt",
+                "start": 3,
+                "count": 3,
+                "keyword": "needle",
+                "show_linenos": false,
+            }),
+            file_tool_context(&session),
+        )
+        .await
+        .unwrap();
+    let write = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "note.txt", "content": "changed\n"}),
+    )
+    .await;
+
+    assert_eq!(read.outcome, ToolExecutionOutcome::BusinessFailure);
+    assert_eq!(read.output["path"], "note.txt");
+    assert_eq!(read.output["status"], "error");
+    assert_eq!(read.output["line"], 2);
+    assert!(read.output["msg"]
+        .as_str()
+        .is_some_and(|message| message.contains("code_run")));
+    assert_eq!(write["status"], "error");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), original);
+}
+
+#[tokio::test]
+async fn requested_page_long_line_is_business_failure_and_does_not_authorize_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    let original = format!("{}\ntail\n", "x".repeat(512));
+    tokio::fs::write(&path, &original).await.unwrap();
+    let mut config = test_tool_config(dir.path());
+    config.file_read_max_chars = 32;
+    let registry = ToolRegistry::new(&config).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+
+    let read = registry
+        .dispatch_with_context(
+            "file_read",
+            json!({"path": "note.txt", "count": 1, "show_linenos": false}),
+            file_tool_context(&session),
+        )
+        .await
+        .unwrap();
+    let write = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "note.txt", "content": "changed\n"}),
+    )
+    .await;
+
+    assert_eq!(read.outcome, ToolExecutionOutcome::BusinessFailure);
+    assert_eq!(read.output["line"], 1);
+    assert!(read.output["msg"]
+        .as_str()
+        .is_some_and(|message| message.contains("code_run")));
+    assert_eq!(write["status"], "error");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), original);
+}
+
+#[tokio::test]
+async fn long_line_outside_requested_window_does_not_fail_safe_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, format!("head\n{}\ntail\n", "x".repeat(512)))
+        .await
+        .unwrap();
+    let mut config = test_tool_config(dir.path());
+    config.file_read_max_chars = 32;
+    let registry = ToolRegistry::new(&config).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+
+    let read = registry
+        .dispatch_with_context(
+            "file_read",
+            json!({"path": "note.txt", "count": 1, "show_linenos": false}),
+            file_tool_context(&session),
+        )
+        .await
+        .unwrap();
+    let write = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "note.txt", "content": "changed\n"}),
+    )
+    .await;
+
+    assert_eq!(read.outcome, ToolExecutionOutcome::Completed);
+    assert_eq!(read.output["content"], "head\n");
+    assert_eq!(read.output["page"]["returned_start"], 1);
+    assert_eq!(read.output["page"]["returned_end"], 1);
+    assert_eq!(read.output["page"]["stop_reason"], "count");
+    assert_eq!(write["status"], "error");
+}
+
+#[tokio::test]
+async fn file_read_treats_blank_keyword_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::fs::write(dir.path().join("note.txt"), "one\ntwo\nthree\nfour\nfive\n")
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+
+    for keyword in ["", " \t "] {
+        let result = registry
+            .dispatch(
+                "file_read",
+                serde_json::json!({
+                    "path": "note.txt",
+                    "start": 3,
+                    "count": 2,
+                    "keyword": keyword,
+                    "show_linenos": false
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.output["content"], "three\nfour\n");
+        assert_eq!(result.output["page"]["returned_start"], 3);
+        assert_eq!(result.output["page"]["returned_end"], 4);
+        assert_eq!(result.output["page"]["keyword_match_line"], Value::Null);
+    }
 }
 
 #[tokio::test]
@@ -69,7 +249,7 @@ async fn file_read_accepts_absolute_path() {
         )
         .await
         .unwrap();
-    assert_eq!(result.output["content"], "1|secret");
+    assert_eq!(result.output["content"], "1|secret\n");
 }
 
 #[tokio::test]
@@ -105,7 +285,7 @@ async fn tilde_home_paths_execute_all_file_tools_and_code_run_cwd() {
         json!({"path": tilde_path, "count": 10_000, "show_linenos": false}),
     )
     .await;
-    assert_eq!(read["content"], "before");
+    assert_eq!(read["content"], "before\n");
     assert_eq!(read["truncated"], false);
 
     let write = dispatch_file_tool(
@@ -171,7 +351,7 @@ async fn other_user_tilde_path_remains_workspace_relative() {
         .await
         .unwrap();
 
-    assert_eq!(result.output["content"], "workspace-owned");
+    assert_eq!(result.output["content"], "workspace-owned\n");
     assert_eq!(result.output["truncated"], false);
 }
 
@@ -200,7 +380,8 @@ async fn shell_syntax_in_file_paths_is_not_expanded() {
             .await
             .unwrap();
         assert_eq!(
-            result.output["content"], expected,
+            result.output["content"],
+            format!("{expected}\n"),
             "{raw_path} must stay literal"
         );
         assert_eq!(result.output["truncated"], false);
@@ -267,6 +448,31 @@ async fn file_patch_replaces_unique_block() {
 }
 
 #[tokio::test]
+async fn file_patch_uniqueness_uses_non_overlapping_exact_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, "aaa").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = full_file_read(&registry, &session, "note.txt").await;
+
+    let output = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({
+            "path": "note.txt",
+            "old_content": "aa",
+            "new_content": "X",
+        }),
+    )
+    .await;
+
+    assert_eq!(output["status"], "success");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "Xa");
+}
+
+#[tokio::test]
 async fn file_patch_zero_and_multiple_matches_are_typed_business_failures() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
@@ -275,8 +481,10 @@ async fn file_patch_zero_and_multiple_matches_are_typed_business_failures() {
     let session = SessionId::from_str("session_aaaaaaaa").unwrap();
     let _ = full_file_read(&registry, &session, "note.txt").await;
 
-    for (old_content, expected_message) in [("missing", "未找到匹配"), ("alpha", "找到 2 处匹配")]
-    {
+    for (old_content, expected_message) in [
+        ("missing", "未找到匹配"),
+        ("alpha", "old_content 至少匹配两处"),
+    ] {
         let result = registry
             .dispatch_with_context(
                 "file_patch",
@@ -328,6 +536,66 @@ async fn file_write_supports_prepend() {
 }
 
 #[tokio::test]
+async fn cancelled_file_write_does_not_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, "before\n").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = full_file_read(&registry, &session, "note.txt").await;
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+
+    let error = registry
+        .dispatch_with_context(
+            "file_write",
+            json!({"path": "note.txt", "content": "after\n"}),
+            ToolDispatchContext {
+                current_session_id: Some(session),
+                cancellation: Some(cancellation),
+                ..ToolDispatchContext::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ToolError::Interrupted));
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "before\n");
+}
+
+#[tokio::test]
+async fn cancelled_file_patch_does_not_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, "before\n").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = full_file_read(&registry, &session, "note.txt").await;
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+
+    let error = registry
+        .dispatch_with_context(
+            "file_patch",
+            json!({
+                "path": "note.txt",
+                "old_content": "before",
+                "new_content": "after",
+            }),
+            ToolDispatchContext {
+                current_session_id: Some(session),
+                cancellation: Some(cancellation),
+                ..ToolDispatchContext::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ToolError::Interrupted));
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "before\n");
+}
+
+#[tokio::test]
 async fn read_state_is_session_scoped_and_same_session_stays_authorized() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
@@ -357,6 +625,88 @@ async fn read_state_is_session_scoped_and_same_session_stays_authorized() {
     assert_eq!(cross_session["status"], "error");
     assert_eq!(same_session["status"], "success");
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "from-a\n");
+}
+
+#[tokio::test]
+async fn checkpoint_rollback_keeps_file_write_but_restores_stale_read_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, "alpha\nbeta\n").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let context = file_tool_context(&session);
+
+    registry
+        .dispatch_with_context(
+            "file_read",
+            json!({
+                "path": "note.txt",
+                "start": 1,
+                "count": 1,
+                "show_linenos": false,
+            }),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    registry
+        .begin_file_read_state_checkpoint(&session, "turn_1")
+        .await
+        .unwrap();
+    registry
+        .dispatch_with_context(
+            "file_read",
+            json!({
+                "path": "note.txt",
+                "start": 2,
+                "count": 1,
+                "show_linenos": false,
+            }),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    let patch = registry
+        .dispatch_with_context(
+            "file_patch",
+            json!({
+                "path": "note.txt",
+                "old_content": "beta",
+                "new_content": "BETA",
+            }),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch.output["status"], "success");
+
+    registry
+        .rollback_file_read_state_checkpoint(&session, "turn_1")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read_to_string(&path).await.unwrap(),
+        "alpha\nBETA\n"
+    );
+    let stale = registry
+        .dispatch_with_context(
+            "file_patch",
+            json!({
+                "path": "note.txt",
+                "old_content": "alpha",
+                "new_content": "ALPHA",
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.outcome, ToolExecutionOutcome::BusinessFailure);
+    assert_eq!(stale.output["stale"], true);
+    assert_eq!(
+        tokio::fs::read_to_string(path).await.unwrap(),
+        "alpha\nBETA\n"
+    );
 }
 
 #[tokio::test]
@@ -425,7 +775,7 @@ async fn partial_keyword_and_truncated_reads_do_not_authorize_write() {
             json!({
                 "path": "keyword.txt",
                 "keyword": "beta",
-                "count": 3,
+                "count": 1,
                 "show_linenos": false,
             }),
         ),
@@ -465,14 +815,14 @@ async fn partial_keyword_and_truncated_reads_do_not_authorize_write() {
 }
 
 #[tokio::test]
-async fn config_truncated_read_reports_limit_and_requires_user_config_change_before_write() {
+async fn max_chars_truncation_can_page_and_then_authorize_complete_write() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_tool_config(dir.path());
-    config.file_read_max_chars = 5;
+    config.file_read_max_chars = 4;
     let registry = ToolRegistry::new(&config).unwrap();
     let session = SessionId::from_str("session_aaaaaaaa").unwrap();
     let path = dir.path().join("note.txt");
-    tokio::fs::write(&path, "abcdef\n").await.unwrap();
+    tokio::fs::write(&path, "abc\ndef\n").await.unwrap();
 
     let read = dispatch_file_tool(
         &registry,
@@ -481,6 +831,36 @@ async fn config_truncated_read_reports_limit_and_requires_user_config_change_bef
         json!({"path": "note.txt", "count": 100, "show_linenos": false}),
     )
     .await;
+    let blocked_write = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "note.txt", "content": "changed\n"}),
+    )
+    .await;
+    let local_patch = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({"path": "note.txt", "old_content": "abc", "new_content": "ABC"}),
+    )
+    .await;
+    assert_eq!(read["truncated"], true);
+    assert_eq!(read["page"]["next_start"], 2);
+    assert_eq!(read["page"]["stop_reason"], "max_chars");
+    assert_eq!(blocked_write["status"], "error");
+    assert!(blocked_write.get("requires_user_config_change").is_none());
+    assert_eq!(local_patch["status"], "success");
+
+    let second = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "note.txt", "start": 2, "show_linenos": false}),
+    )
+    .await;
+    assert_eq!(second["content"], "def\n");
+    assert_eq!(second["page"]["reaches_eof"], true);
     let write = dispatch_file_tool(
         &registry,
         &session,
@@ -488,25 +868,231 @@ async fn config_truncated_read_reports_limit_and_requires_user_config_change_bef
         json!({"path": "note.txt", "content": "changed\n"}),
     )
     .await;
+    assert_eq!(write["status"], "success");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "changed\n");
+}
+
+#[tokio::test]
+async fn paged_reads_merge_out_of_order_but_gap_is_not_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.txt");
+    let content = (1..=264)
+        .map(|line| format!("line-{line:03}\n"))
+        .collect::<String>();
+    tokio::fs::write(&path, content).await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+
+    let first = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "large.txt", "start": 1, "count": 130, "show_linenos": false}),
+    )
+    .await;
+    let tail = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "large.txt", "start": 201, "count": 64, "show_linenos": false}),
+    )
+    .await;
+    let blocked = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "large.txt", "content": "blocked\n"}),
+    )
+    .await;
+
+    assert_eq!(first["page"]["returned_end"], 130);
+    assert_eq!(first["page"]["next_start"], 131);
+    assert_eq!(tail["page"]["returned_start"], 201);
+    assert_eq!(tail["page"]["reaches_eof"], true);
+    assert_eq!(blocked["status"], "error");
+    assert_eq!(blocked["required_read"]["kind"], "complete");
+
+    let middle = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "large.txt", "start": 131, "count": 70, "show_linenos": false}),
+    )
+    .await;
+    assert_eq!(middle["page"]["returned_end"], 200);
+    let allowed = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "large.txt", "content": "complete\n"}),
+    )
+    .await;
+    assert_eq!(allowed["status"], "success");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "complete\n");
+}
+
+#[tokio::test]
+async fn unique_patch_needs_only_target_line_and_preserves_partial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.txt");
+    tokio::fs::write(&path, "unread-before\nTARGET\nunread-after\n")
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let read = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "partial.txt", "start": 2, "count": 1, "show_linenos": false}),
+    )
+    .await;
+    assert_eq!(read["content"], "TARGET\n");
+
     let patch = dispatch_file_tool(
         &registry,
         &session,
         "file_patch",
-        json!({"path": "note.txt", "old_content": "abcdef", "new_content": "changed"}),
+        json!({"path": "partial.txt", "old_content": "TARGET", "new_content": "DONE"}),
+    )
+    .await;
+    assert_eq!(patch["status"], "success");
+    assert_eq!(
+        tokio::fs::read_to_string(&path).await.unwrap(),
+        "unread-before\nDONE\nunread-after\n"
+    );
+
+    let overwrite = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "partial.txt", "content": "must-not-overwrite\n"}),
+    )
+    .await;
+    assert_eq!(overwrite["status"], "error");
+}
+
+#[tokio::test]
+async fn eof_page_authorizes_append_but_not_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tail.txt");
+    tokio::fs::write(&path, "unread\nlast-line").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let tail = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "tail.txt", "start": 2, "count": 1, "show_linenos": false}),
+    )
+    .await;
+    assert_eq!(tail["page"]["reaches_eof"], true);
+    assert_eq!(tail["page"]["ends_with_newline"], false);
+
+    let append = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "tail.txt", "mode": "append", "content": "\n成功审核\n"}),
+    )
+    .await;
+    assert_eq!(append["status"], "success");
+    assert_eq!(
+        tokio::fs::read_to_string(&path).await.unwrap(),
+        "unread\nlast-line\n成功审核\n"
+    );
+
+    let overwrite = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "tail.txt", "content": "blocked\n"}),
+    )
+    .await;
+    assert_eq!(overwrite["status"], "error");
+}
+
+#[tokio::test]
+async fn patch_that_joins_an_unread_neighbor_requires_more_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("boundary.txt");
+    tokio::fs::write(&path, "first\nsecond\n").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "boundary.txt", "start": 1, "count": 1, "show_linenos": false}),
     )
     .await;
 
-    assert_eq!(read["truncated"], true);
-    for output in [&write, &patch] {
-        assert_eq!(output["status"], "error");
-        assert_eq!(output["file_read_max_chars"], 5);
-        assert_eq!(output["requires_user_config_change"], true);
-        let message = output["msg"].as_str().unwrap();
-        assert!(message.contains("分页读取只能查看局部内容"));
-        assert!(message.contains("[agent.tool].file_read_max_chars=5"));
-        assert!(message.contains("重启 ACN 后重新完整 file_read 并重试"));
-    }
-    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "abcdef\n");
+    let rejected = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({"path": "boundary.txt", "old_content": "first\n", "new_content": "first"}),
+    )
+    .await;
+    assert_eq!(rejected["status"], "error");
+    assert_eq!(rejected["required_read"]["kind"], "range");
+    assert_eq!(rejected["required_read"]["start"], 1);
+    assert_eq!(rejected["required_read"]["count"], 2);
+    assert_eq!(
+        tokio::fs::read_to_string(&path).await.unwrap(),
+        "first\nsecond\n"
+    );
+
+    let _ = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "boundary.txt", "start": 2, "count": 1, "show_linenos": false}),
+    )
+    .await;
+    let allowed = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({"path": "boundary.txt", "old_content": "first\n", "new_content": "first"}),
+    )
+    .await;
+    assert_eq!(allowed["status"], "success");
+    assert_eq!(
+        tokio::fs::read_to_string(path).await.unwrap(),
+        "firstsecond\n"
+    );
+}
+
+#[tokio::test]
+async fn replace_all_requires_complete_coverage_even_for_one_match() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::fs::write(dir.path().join("replace.txt"), "target\nunread\n")
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_read",
+        json!({"path": "replace.txt", "count": 1, "show_linenos": false}),
+    )
+    .await;
+    let result = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({
+            "path": "replace.txt",
+            "old_content": "target",
+            "new_content": "done",
+            "replace_all": true
+        }),
+    )
+    .await;
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["required_read"]["kind"], "complete");
 }
 
 #[tokio::test]
@@ -561,8 +1147,9 @@ async fn existing_file_write_modes_require_full_read() {
     for (mode, output) in outcomes {
         assert_eq!(
             output["status"], "error",
-            "已有文件的 {mode} 必须先完整 file_read"
+            "已有文件的 {mode} 必须先取得对应读取许可"
         );
+        assert!(output.get("stale").is_none());
     }
 }
 
@@ -685,7 +1272,7 @@ async fn utf8_file_read_limit_counts_chars_and_authorizes_write() {
 }
 
 #[tokio::test]
-async fn file_patch_many_matches_reports_every_start_line() {
+async fn file_patch_many_matches_returns_bounded_ambiguity_error() {
     let dir = tempfile::tempdir().unwrap();
     let line_count = 512usize;
     tokio::fs::write(dir.path().join("many.txt"), "needle\n".repeat(line_count))
@@ -708,15 +1295,12 @@ async fn file_patch_many_matches_reports_every_start_line() {
     .await;
 
     assert_eq!(output["status"], "error");
-    let expected = (1..=line_count)
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>()
-        .join("、");
     let msg = output["msg"].as_str().unwrap();
-    assert!(
-        msg.contains(&format!("第 {expected} 行")),
-        "多匹配错误必须包含全部起始行号: {msg}"
+    assert_eq!(
+        msg,
+        "old_content 至少匹配两处，必须全局唯一。请扩大文本块并加入目标附近上下文，或在确认全部替换时使用 replace_all=true。"
     );
+    assert!(!msg.contains(&line_count.to_string()));
 }
 
 #[tokio::test]
@@ -755,7 +1339,7 @@ async fn file_patch_replace_all_updates_every_match_and_diff() {
 }
 
 #[tokio::test]
-async fn file_patch_rejects_missing_stale_and_noop_targets() {
+async fn file_patch_rejects_missing_unread_zero_match_and_stale_targets() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
     tokio::fs::write(&path, "old\n").await.unwrap();
@@ -776,13 +1360,6 @@ async fn file_patch_rejects_missing_stale_and_noop_targets() {
         json!({"path": "note.txt", "old_content": "old", "new_content": "new"}),
     )
     .await;
-    let noop = dispatch_file_tool(
-        &registry,
-        &session,
-        "file_patch",
-        json!({"path": "note.txt", "old_content": "old", "new_content": "old"}),
-    )
-    .await;
     let _ = full_file_read(&registry, &session, "note.txt").await;
     let zero_match = dispatch_file_tool(
         &registry,
@@ -791,7 +1368,7 @@ async fn file_patch_rejects_missing_stale_and_noop_targets() {
         json!({"path": "note.txt", "old_content": "absent", "new_content": "new"}),
     )
     .await;
-    tokio::fs::write(&path, "external\n").await.unwrap();
+    tokio::fs::write(&path, "old\nexternal\n").await.unwrap();
     let stale = dispatch_file_tool(
         &registry,
         &session,
@@ -802,13 +1379,114 @@ async fn file_patch_rejects_missing_stale_and_noop_targets() {
 
     assert_eq!(missing["status"], "error");
     assert_eq!(unread["status"], "error");
-    assert_eq!(noop["status"], "error");
     assert_eq!(zero_match["status"], "error");
     assert!(zero_match["msg"]
         .as_str()
         .is_some_and(|msg| msg.contains("重新 file_read")));
     assert_eq!(stale["status"], "error");
-    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "external\n");
+    assert_eq!(stale["stale"], true);
+    assert_eq!(
+        tokio::fs::read_to_string(path).await.unwrap(),
+        "old\nexternal\n"
+    );
+}
+
+#[tokio::test]
+async fn disabled_file_edit_authority_allows_existing_file_edits_without_read_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, "old\nold\n").await.unwrap();
+    let mut config = test_tool_config(dir.path());
+    config.file_edit_authority_enabled = false;
+    let registry = ToolRegistry::new(&config).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let context = ToolDispatchContext {
+        current_session_id: Some(session.clone()),
+        current_turn_id: Some("turn_1".into()),
+        ..ToolDispatchContext::default()
+    };
+
+    assert!(registry.file_read_state_scope(&context).is_none());
+    registry
+        .begin_file_read_state_checkpoint(&session, "turn_1")
+        .await
+        .unwrap();
+    registry
+        .commit_file_read_state_checkpoint(&session, "turn_1")
+        .await
+        .unwrap();
+
+    let patched = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({
+            "path": "note.txt",
+            "old_content": "old",
+            "new_content": "patched",
+            "replace_all": true,
+        }),
+    )
+    .await;
+    assert_eq!(patched["status"], "success");
+    assert_eq!(patched["replacements"], 2);
+
+    let overwritten = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_write",
+        json!({"path": "note.txt", "content": "overwritten\n"}),
+    )
+    .await;
+    assert_eq!(overwritten["status"], "success");
+    assert_eq!(
+        tokio::fs::read_to_string(path).await.unwrap(),
+        "overwritten\n"
+    );
+}
+
+#[tokio::test]
+async fn file_patch_noop_writes_normally_and_preserves_read_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    tokio::fs::write(&path, "old\n").await.unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = full_file_read(&registry, &session, "note.txt").await;
+    #[cfg(unix)]
+    let inode_before = {
+        use std::os::unix::fs::MetadataExt;
+        tokio::fs::metadata(&path).await.unwrap().ino()
+    };
+
+    let mut noop = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({"path": "note.txt", "old_content": "old", "new_content": "old"}),
+    )
+    .await;
+
+    assert_eq!(noop["status"], "success");
+    assert_eq!(noop["replacements"], 1);
+    assert!(crate::tool::diff::take_file_change(&mut noop).is_none());
+    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "old\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode_after = tokio::fs::metadata(&path).await.unwrap().ino();
+        assert_ne!(inode_after, inode_before, "no-op patch 仍应完成原子替换");
+    }
+
+    let follow_up = dispatch_file_tool(
+        &registry,
+        &session,
+        "file_patch",
+        json!({"path": "note.txt", "old_content": "old", "new_content": "new"}),
+    )
+    .await;
+    assert_eq!(follow_up["status"], "success");
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "new\n");
 }
 
 #[tokio::test]
@@ -874,6 +1552,7 @@ async fn external_change_after_read_is_rejected() {
     .await;
 
     assert_eq!(output["status"], "error");
+    assert_eq!(output["stale"], true);
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "external\n");
 }
 
@@ -900,7 +1579,7 @@ async fn missing_session_context_cannot_establish_file_write_authorization() {
         .await
         .unwrap();
 
-    assert_eq!(read.output["content"], "original");
+    assert_eq!(read.output["content"], "original\n");
     assert_eq!(write.output["status"], "error");
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "original\n");
 }
@@ -976,6 +1655,190 @@ async fn concurrent_appends_do_not_lose_updates() {
 }
 
 #[tokio::test]
+async fn independent_registries_share_file_write_lock_and_reject_stale_second_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let base_acn_home = dir.path().join("acn");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    let path = workspace.join("note.txt");
+    tokio::fs::write(&path, "base\n").await.unwrap();
+    let lock_root = paths::base_acn_home_file_write_locks_dir(&base_acn_home);
+    let first_registry = Arc::new(
+        ToolRegistry::new(&test_tool_config(&workspace))
+            .unwrap()
+            .with_file_write_lock_root(lock_root.clone()),
+    );
+    let second_registry = Arc::new(
+        ToolRegistry::new(&test_tool_config(&workspace))
+            .unwrap()
+            .with_file_write_lock_root(lock_root.clone()),
+    );
+    let first_session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let second_session = SessionId::from_str("session_bbbbbbbb").unwrap();
+    let _ = full_file_read(&first_registry, &first_session, "note.txt").await;
+    let _ = full_file_read(&second_registry, &second_session, "note.txt").await;
+
+    let stable_key = tokio::fs::canonicalize(&path).await.unwrap();
+    let lock_path = paths::file_write_lock_path(&lock_root, &stable_key);
+    let blocker = FileLockGuard::lock_exclusive(&lock_path).await.unwrap();
+    let start = Arc::new(tokio::sync::Barrier::new(3));
+    let spawn_write = |registry: Arc<ToolRegistry>, session: SessionId, content: &'static str| {
+        let start = Arc::clone(&start);
+        tokio::spawn(async move {
+            start.wait().await;
+            dispatch_file_tool(
+                &registry,
+                &session,
+                "file_write",
+                json!({"path": "note.txt", "content": content}),
+            )
+            .await
+        })
+    };
+    let first = spawn_write(first_registry, first_session, "first\n");
+    let second = spawn_write(second_registry, second_session, "second\n");
+    start.wait().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!first.is_finished());
+    assert!(!second.is_finished());
+    drop(blocker);
+
+    let first = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .unwrap()
+        .unwrap();
+    let successes = [&first, &second]
+        .into_iter()
+        .filter(|output| output["status"] == "success")
+        .count();
+    assert_eq!(successes, 1);
+    assert!(first["status"] == "error" || second["status"] == "error");
+    let content = tokio::fs::read_to_string(path).await.unwrap();
+    assert!(content == "first\n" || content == "second\n");
+    assert!(lock_path.is_file(), "lock 文件不得在释放时删除");
+}
+
+#[tokio::test]
+async fn independent_registries_share_file_write_lock_for_concurrent_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    let lock_root = paths::base_acn_home_file_write_locks_dir(&dir.path().join("acn"));
+    let first_registry = Arc::new(
+        ToolRegistry::new(&test_tool_config(&workspace))
+            .unwrap()
+            .with_file_write_lock_root(lock_root.clone()),
+    );
+    let second_registry = Arc::new(
+        ToolRegistry::new(&test_tool_config(&workspace))
+            .unwrap()
+            .with_file_write_lock_root(lock_root.clone()),
+    );
+    let path = workspace.join("created.txt");
+    let stable_key = tokio::fs::canonicalize(&workspace)
+        .await
+        .unwrap()
+        .join("created.txt");
+    let lock_path = paths::file_write_lock_path(&lock_root, &stable_key);
+    let blocker = FileLockGuard::lock_exclusive(&lock_path).await.unwrap();
+    let start = Arc::new(tokio::sync::Barrier::new(3));
+    let spawn_create =
+        |registry: Arc<ToolRegistry>, session: &'static str, content: &'static str| {
+            let start = Arc::clone(&start);
+            tokio::spawn(async move {
+                start.wait().await;
+                dispatch_file_tool(
+                    &registry,
+                    &SessionId::from_str(session).unwrap(),
+                    "file_write",
+                    json!({"path": "created.txt", "content": content}),
+                )
+                .await
+            })
+        };
+    let first = spawn_create(first_registry, "session_aaaaaaaa", "first\n");
+    let second = spawn_create(second_registry, "session_bbbbbbbb", "second\n");
+    start.wait().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!first.is_finished());
+    assert!(!second.is_finished());
+    drop(blocker);
+
+    let first = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        [&first, &second]
+            .into_iter()
+            .filter(|output| output["status"] == "success")
+            .count(),
+        1
+    );
+    assert!(first["status"] == "error" || second["status"] == "error");
+    let content = tokio::fs::read_to_string(path).await.unwrap();
+    assert!(content == "first\n" || content == "second\n");
+}
+
+#[tokio::test]
+async fn waiting_for_file_write_lock_respects_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let base_acn_home = dir.path().join("acn");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    let path = workspace.join("note.txt");
+    tokio::fs::write(&path, "base\n").await.unwrap();
+    let lock_root = paths::base_acn_home_file_write_locks_dir(&base_acn_home);
+    let registry = Arc::new(
+        ToolRegistry::new(&test_tool_config(&workspace))
+            .unwrap()
+            .with_file_write_lock_root(lock_root.clone()),
+    );
+    let session = SessionId::from_str("session_aaaaaaaa").unwrap();
+    let _ = full_file_read(&registry, &session, "note.txt").await;
+    let stable_key = tokio::fs::canonicalize(&path).await.unwrap();
+    let lock_path = paths::file_write_lock_path(&lock_root, &stable_key);
+    let blocker = FileLockGuard::lock_exclusive(&lock_path).await.unwrap();
+    let cancellation = CancellationToken::new();
+    let task = {
+        let registry = Arc::clone(&registry);
+        let cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            registry
+                .dispatch_with_context(
+                    "file_write",
+                    json!({"path": "note.txt", "content": "changed\n"}),
+                    ToolDispatchContext {
+                        current_session_id: Some(session),
+                        cancellation: Some(cancellation),
+                        ..ToolDispatchContext::default()
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished());
+    cancellation.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(ToolError::Interrupted)));
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "base\n");
+    drop(blocker);
+}
+
+#[tokio::test]
 async fn path_lock_registry_prunes_unused_paths() {
     let dir = tempfile::tempdir().unwrap();
     let registry = ToolRegistry::new(&test_tool_config(dir.path())).unwrap();
@@ -1023,6 +1886,88 @@ async fn file_write_preserves_leaf_symlink_and_updates_target() {
     assert_eq!(tokio::fs::read_to_string(target).await.unwrap(), "new\n");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn path_lock_follows_symlink_before_parent_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let target_parent = dir.path().join("target");
+    let linked_dir = target_parent.join("linked");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    tokio::fs::create_dir_all(&linked_dir).await.unwrap();
+    tokio::fs::symlink(&linked_dir, workspace.join("alias"))
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(&workspace)).unwrap();
+
+    let through_symlink = registry
+        .path_lock(&workspace.join("alias/../shared.txt"))
+        .await
+        .unwrap();
+    let canonical_target = registry
+        .path_lock(&target_parent.join("shared.txt"))
+        .await
+        .unwrap();
+
+    assert!(Arc::ptr_eq(&through_symlink, &canonical_target));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_write_rejects_new_memory_file_through_symlinked_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let memories = dir.path().join("agent-a/memories");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    tokio::fs::create_dir_all(&memories).await.unwrap();
+    tokio::fs::symlink(&memories, workspace.join("private_alias"))
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(&workspace)).unwrap();
+
+    let error = registry
+        .dispatch(
+            "file_write",
+            json!({"path": "private_alias/MEMORY.md", "content": "bypass"}),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("agent 私有受保护文件"));
+    assert!(!memories.join("MEMORY.md").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_write_rejects_new_memory_files_through_symlink_and_parent_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let memories = dir.path().join("agent-a/memories");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    tokio::fs::create_dir_all(&memories).await.unwrap();
+    tokio::fs::symlink(&memories, workspace.join("private_alias"))
+        .await
+        .unwrap();
+    let registry = ToolRegistry::new(&test_tool_config(&workspace)).unwrap();
+
+    for file_name in ["MEMORY.md", "USER.md"] {
+        let error = registry
+            .dispatch(
+                "file_write",
+                json!({
+                    "path": format!("private_alias/newdir/../{file_name}"),
+                    "content": "bypass",
+                }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("agent 私有受保护文件"));
+        assert!(!memories.join(file_name).exists());
+    }
+    assert!(!memories.join("newdir").exists());
+}
+
 #[tokio::test]
 async fn direct_file_tools_reject_memory_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -1046,7 +1991,7 @@ async fn direct_file_tools_reject_memory_files() {
         )
         .await
         .unwrap_err();
-    assert!(write_err.to_string().contains("memory 工具"));
+    assert!(write_err.to_string().contains("agent 私有受保护文件"));
 
     let patch_err = registry
         .dispatch(
@@ -1059,7 +2004,7 @@ async fn direct_file_tools_reject_memory_files() {
         )
         .await
         .unwrap_err();
-    assert!(patch_err.to_string().contains("memory 工具"));
+    assert!(patch_err.to_string().contains("agent 私有受保护文件"));
 }
 
 #[tokio::test]

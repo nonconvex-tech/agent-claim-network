@@ -4,6 +4,22 @@ import { isStaticDemo } from './runtime'
 
 export type QueryValue = string | number | boolean | null | undefined
 
+export class ApiError extends Error {
+  readonly status: number
+  readonly statusText: string
+
+  constructor(
+    message: string,
+    status: number,
+    statusText: string,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.statusText = statusText
+  }
+}
+
 function buildQuery(params?: Record<string, QueryValue>) {
   const searchParams = new URLSearchParams()
   Object.entries(params ?? {}).forEach(([key, value]) => {
@@ -26,20 +42,26 @@ async function request<T>(
   const session = readAdminSession()
   const response = await fetch(`${path}${buildQuery(query)}`, {
     ...init,
+    credentials: 'same-origin',
+    cache: 'no-store',
     headers: {
       'Content-Type': 'application/json',
       'X-ACN-Workbench': '1',
-      ...(session ? { Authorization: session.authorization } : {}),
+      ...(session ? { 'X-ACN-Admin-Session': session.id } : {}),
       ...(init?.headers ?? {}),
     },
   })
 
   if (!response.ok) {
     if (response.status === 401) {
-      clearAdminSession()
+      clearAdminSession(session?.id)
     }
     const text = await response.text()
-    throw new Error(text || `${response.status} ${response.statusText}`)
+    throw new ApiError(
+      text || `${response.status} ${response.statusText}`,
+      response.status,
+      response.statusText,
+    )
   }
 
   if (response.status === 204) {

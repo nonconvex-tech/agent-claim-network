@@ -18,7 +18,7 @@ pub(super) fn drain_sse_frames(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 pub(super) fn sse_frame_data(frame: &[u8]) -> Result<Option<String>, ChatCompletionsError> {
-    let text = std::str::from_utf8(frame).map_err(|e| ChatCompletionsError::OutputShape {
+    let text = std::str::from_utf8(frame).map_err(|e| ChatCompletionsError::StreamFailure {
         reason: format!("SSE frame 不是 UTF-8: {e}"),
         raw: String::from_utf8_lossy(frame).to_string(),
     })?;
@@ -51,6 +51,7 @@ fn find_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
 pub(super) struct ChatStreamAccumulator {
     role: Option<String>,
     content: String,
+    refusal: String,
     tool_calls: FxHashMap<usize, ToolCallDraft>,
     finish_reason: Option<ChatFinishReason>,
     usage: Option<Value>,
@@ -65,8 +66,25 @@ impl ChatStreamAccumulator {
         if data.trim() == "[DONE]" {
             return Ok(());
         }
-        let frame = serde_json::from_str::<ChatStreamFrame>(data)
-            .map_err(ChatCompletionsError::ResponseJson)?;
+        let frame = serde_json::from_str::<ChatStreamFrame>(data).map_err(|error| {
+            ChatCompletionsError::StreamFailure {
+                reason: format!("SSE data JSON 解析失败: {error}"),
+                raw: data.to_string(),
+            }
+        })?;
+        if let Some(error) = frame.error {
+            let body = serde_json::json!({"error": error}).to_string();
+            return Err(ChatCompletionsError::Failed {
+                code: super::safe_chat_error_code(&body),
+                message: super::normalize_chat_error_body(&body),
+            });
+        }
+        if self.finish_reason.is_some() && !frame.choices.is_empty() {
+            return Err(ChatCompletionsError::StreamFailure {
+                reason: "finish_reason 后仍收到 choice delta".into(),
+                raw: data.to_string(),
+            });
+        }
         if let Some(usage) = frame.usage {
             self.usage = Some(usage);
         }
@@ -82,6 +100,9 @@ impl ChatStreamAccumulator {
                 if !content.is_empty() {
                     emit(ChatStreamEvent::ContentDelta { text: content });
                 }
+            }
+            if let Some(refusal) = choice.delta.refusal {
+                self.refusal.push_str(&refusal);
             }
             for tool_call in choice.delta.tool_calls {
                 let index = tool_call.index.unwrap_or(self.tool_calls.len());
@@ -108,7 +129,7 @@ impl ChatStreamAccumulator {
     pub(super) fn finish(self) -> Result<ChatCompletionResponse, ChatCompletionsError> {
         let finish_reason =
             self.finish_reason
-                .ok_or_else(|| ChatCompletionsError::OutputShape {
+                .ok_or_else(|| ChatCompletionsError::StreamFailure {
                     reason: "stream 在明确 finish_reason 前结束".into(),
                     raw: String::new(),
                 })?;
@@ -119,7 +140,7 @@ impl ChatStreamAccumulator {
             let draft =
                 self.tool_calls
                     .get(&index)
-                    .ok_or_else(|| ChatCompletionsError::OutputShape {
+                    .ok_or_else(|| ChatCompletionsError::StreamFailure {
                         reason: format!("stream tool_call index={index} 缺少 draft"),
                         raw: String::new(),
                     })?;
@@ -131,6 +152,11 @@ impl ChatStreamAccumulator {
                 None
             } else {
                 Some(self.content)
+            },
+            refusal: if self.refusal.is_empty() {
+                None
+            } else {
+                Some(self.refusal)
             },
             tool_calls,
         };
@@ -157,14 +183,14 @@ impl ToolCallDraft {
         let id = self
             .id
             .clone()
-            .ok_or_else(|| ChatCompletionsError::OutputShape {
+            .ok_or_else(|| ChatCompletionsError::StreamFailure {
                 reason: format!("stream tool_call index={index} 缺少 id"),
                 raw: String::new(),
             })?;
         let name = self
             .name
             .clone()
-            .ok_or_else(|| ChatCompletionsError::OutputShape {
+            .ok_or_else(|| ChatCompletionsError::StreamFailure {
                 reason: format!("stream tool_call index={index} 缺少 function.name"),
                 raw: String::new(),
             })?;
@@ -203,6 +229,13 @@ mod tests {
         assert_eq!(frames[0], b"data: {\"a\":1}");
         assert_eq!(frames[1], b"data: {\"b\":2}");
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_sse_frame_is_stream_failure() {
+        let error = sse_frame_data(b"data: \xff").unwrap_err();
+
+        assert!(matches!(error, ChatCompletionsError::StreamFailure { .. }));
     }
 
     #[test]
@@ -280,6 +313,80 @@ mod tests {
 
         assert_eq!(response.choices[0].message.content, None);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn stream_accumulates_refusal_without_emitting_assistant_text() {
+        let mut accumulator = ChatStreamAccumulator::default();
+        let mut events = Vec::new();
+        accumulator
+            .apply_frame(
+                r#"{"choices":[{"delta":{"role":"assistant","refusal":"cannot "}}]}"#,
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+        accumulator
+            .apply_frame(
+                r#"{"choices":[{"delta":{"refusal":"comply"},"finish_reason":"stop"}]}"#,
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+
+        let response = accumulator.finish().unwrap();
+
+        assert_eq!(
+            response.choices[0].message.refusal.as_deref(),
+            Some("cannot comply")
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn stream_rejects_tool_delta_after_finish_reason() {
+        let mut accumulator = ChatStreamAccumulator::default();
+        accumulator
+            .apply_frame(
+                r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+
+        let error = accumulator
+            .apply_frame(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_late","type":"function","function":{"name":"file_write","arguments":"{}"}}]}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, ChatCompletionsError::StreamFailure { .. }));
+    }
+
+    #[test]
+    fn stream_surfaces_structured_error_frame_and_message() {
+        for code in [
+            "content_filter",
+            "unsupported_media_type",
+            "rate_limit_error",
+        ] {
+            let mut accumulator = ChatStreamAccumulator::default();
+            let error = accumulator
+                .apply_frame(
+                    &format!(r#"{{"error":{{"code":"{code}","message":"private request echo"}}}}"#),
+                    &mut |_| {},
+                )
+                .unwrap_err();
+
+            let ChatCompletionsError::Failed {
+                code: actual_code,
+                message,
+            } = error
+            else {
+                panic!("expected structured stream failure");
+            };
+            assert_eq!(actual_code.as_deref(), Some(code));
+            assert!(message.contains(code));
+            assert!(message.contains("private request echo"));
+        }
     }
 
     #[test]

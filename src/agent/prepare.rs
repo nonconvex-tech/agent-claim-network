@@ -147,7 +147,7 @@ pub(super) fn validate_visible_policy_sources(
 /// 失败（validate-before-I/O 不变量保证不留半写状态）。
 pub(super) fn prepare_claims(
     drafts: Vec<crate::api::ClaimDraft>,
-    allowed_source_claim_ids: &FxHashSet<ClaimId>,
+    allowed_source_claim_ids: Option<&FxHashSet<ClaimId>>,
     holder: &AgentId,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Vec<Claim>> {
@@ -164,8 +164,12 @@ pub(super) fn prepare_claims(
                     "new_claims[{idx}].source_claim_ids[{j}]={raw:?} 解析失败 (期望 claim_/policy_ 前缀): {e}"
                 )
             })?;
-            if let SourceId::Claim(id) = &s {
-                if !allowed_source_claim_ids.contains(id) {
+            anyhow::ensure!(
+                s != SourceId::Claim(id.clone()),
+                "new_claims[{idx}].source_claim_ids[{j}]={raw:?} 引用了自身 {id}；移除此来源，Claim 自身的历史版本不属于独立来源，保留其他相关来源"
+            );
+            if let (Some(allowed), SourceId::Claim(id)) = (allowed_source_claim_ids, &s) {
+                if !allowed.contains(id) {
                     anyhow::bail!(
                         "new_claims[{idx}].source_claim_ids[{j}]={raw:?} 不在本次上下文/本批新生成中"
                     );
@@ -193,10 +197,9 @@ pub(super) fn prepare_claims(
 pub(super) fn prepare_claim_updates(
     drafts: Vec<crate::api::ClaimDraft>,
     local_by_id: &FxHashMap<ClaimId, Claim>,
-    allowed_source_claim_ids: &FxHashSet<ClaimId>,
+    allowed_source_claim_ids: Option<&FxHashSet<ClaimId>>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Vec<Claim>> {
-    let updated_at = truncate_to_second(now);
     let mut out = Vec::with_capacity(drafts.len());
     let mut seen_ids = FxHashSet::default();
     for (idx, draft) in drafts.into_iter().enumerate() {
@@ -232,8 +235,12 @@ pub(super) fn prepare_claim_updates(
                     "updated_claims[{idx}].source_claim_ids[{j}]={raw:?} 解析失败 (期望 claim_/policy_ 前缀): {e}"
                 )
             })?;
-            if let SourceId::Claim(id) = &source {
-                if !allowed_source_claim_ids.contains(id) {
+            anyhow::ensure!(
+                source != SourceId::Claim(id.clone()),
+                "updated_claims[{idx}].source_claim_ids[{j}]={raw:?} 引用了自身 {id}；移除此来源，Claim 自身的历史版本不属于独立来源，保留其他相关来源"
+            );
+            if let (Some(allowed), SourceId::Claim(id)) = (allowed_source_claim_ids, &source) {
+                if !allowed.contains(id) {
                     anyhow::bail!(
                         "updated_claims[{idx}].source_claim_ids[{j}]={raw:?} 不在本次上下文/本批新生成中"
                     );
@@ -250,7 +257,10 @@ pub(super) fn prepare_claim_updates(
             confidence: draft.confidence,
             status,
             created_at: existing.created_at,
-            updated_at: Some(updated_at),
+            updated_at: Some(crate::time::next_claim_update_at(
+                now,
+                existing.effective_updated_at(),
+            )),
             source_claim_ids: sources,
             evidence_summary: draft.evidence_summary,
         });
@@ -265,7 +275,7 @@ pub(super) fn prepare_claim_updates(
 ///   生成的 ClaimId（同样已经被加入 `allowed_for_refs`）
 pub(super) fn prepare_disputes(
     drafts: Vec<crate::api::DisputeDraft>,
-    allowed_for_refs: &FxHashSet<ClaimId>,
+    allowed_for_refs: Option<&FxHashSet<ClaimId>>,
     reporter_agent_id: &AgentId,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Vec<Dispute>> {
@@ -288,16 +298,18 @@ pub(super) fn prepare_disputes(
         if parsed.len() < 2 {
             anyhow::bail!("new_disputes[{idx}].claims 至少需要 2 条不同的 claim 引用");
         }
-        let invalid: Vec<String> = parsed
-            .iter()
-            .filter(|id| !allowed_for_refs.contains(*id))
-            .map(ToString::to_string)
-            .collect();
-        if !invalid.is_empty() {
-            anyhow::bail!(
-                "new_disputes[{idx}].claims 包含不在本次上下文/本批新生成中的 claim id: {}",
-                invalid.join(", ")
-            );
+        if let Some(allowed) = allowed_for_refs {
+            let invalid: Vec<String> = parsed
+                .iter()
+                .filter(|id| !allowed.contains(*id))
+                .map(ToString::to_string)
+                .collect();
+            if !invalid.is_empty() {
+                anyhow::bail!(
+                    "new_disputes[{idx}].claims 包含不在本次上下文/本批新生成中的 claim id: {}",
+                    invalid.join(", ")
+                );
+            }
         }
         let dispute_id = DisputeId::from_str(&d.id).map_err(|e| {
             anyhow::anyhow!("new_disputes[{idx}].id 解析失败 (期望真实 DisputeId): {e}")
@@ -360,7 +372,7 @@ mod tests {
                 id.into_string(),
                 Some("not-a-valid-status"),
             )],
-            &FxHashSet::default(),
+            Some(&FxHashSet::default()),
             &holder,
             now,
         )
@@ -369,6 +381,56 @@ mod tests {
         assert_eq!(claims[0].status, ClaimStatus::Active);
         assert_eq!(claims[0].updated_at, None);
         assert_eq!(claims[0].created_at.timestamp_subsec_nanos(), 0);
+    }
+
+    #[test]
+    fn prepare_new_claim_rejects_self_source_even_when_visible() -> anyhow::Result<()> {
+        let id = ClaimId::random();
+        let mut draft = sample_claim_draft(id.to_string(), None);
+        draft.source_claim_ids = vec![id.to_string()];
+        for allowed in [None, Some(FxHashSet::from_iter([id.clone()]))] {
+            let error = prepare_claims(
+                vec![draft.clone()],
+                allowed.as_ref(),
+                &AgentId::new("agent-example")?,
+                "2026-05-19T10:00:00Z".parse()?,
+            )
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("self source was accepted"))?;
+            assert!(error
+                .to_string()
+                .contains("new_claims[0].source_claim_ids[0]"));
+            assert!(error.to_string().contains("引用了自身"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_claim_update_rejects_self_source_and_accepts_other_sources() -> anyhow::Result<()> {
+        let existing = sample_claim(ClaimId::random());
+        let local = FxHashMap::from_iter([(existing.id.clone(), existing.clone())]);
+        let other = ClaimId::random();
+        let policy = PolicyId::random();
+        let allowed = FxHashSet::from_iter([existing.id.clone(), other.clone()]);
+        let mut draft = sample_claim_draft(existing.id.to_string(), Some("active"));
+        draft.source_claim_ids = vec![other.to_string(), existing.id.to_string()];
+        let now = "2026-05-19T10:00:00Z".parse()?;
+        let error = prepare_claim_updates(vec![draft.clone()], &local, Some(&allowed), now)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("self source was accepted"))?;
+        assert!(error
+            .to_string()
+            .contains("updated_claims[0].source_claim_ids[1]"));
+        assert!(error.to_string().contains("引用了自身"));
+
+        draft.source_claim_ids = vec![other.to_string(), policy.to_string(), other.to_string()];
+        let prepared = prepare_claim_updates(vec![draft], &local, Some(&allowed), now)?;
+        assert_eq!(
+            prepared[0].source_claim_ids,
+            vec![SourceId::Claim(other), SourceId::Policy(policy)]
+        );
+        assert!(local[&existing.id].source_claim_ids.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -403,7 +465,7 @@ mod tests {
         let err = prepare_claim_updates(
             vec![sample_claim_draft(existing.id.into_string(), None)],
             &local,
-            &FxHashSet::default(),
+            Some(&FxHashSet::default()),
             "2026-05-19T10:00:00Z".parse().unwrap(),
         )
         .unwrap_err();
@@ -421,7 +483,7 @@ mod tests {
                 Some("unknown"),
             )],
             &local,
-            &FxHashSet::default(),
+            Some(&FxHashSet::default()),
             "2026-05-19T10:00:00Z".parse().unwrap(),
         )
         .unwrap_err();
@@ -440,7 +502,7 @@ mod tests {
         let err = prepare_claim_updates(
             vec![draft],
             &local,
-            &FxHashSet::from_iter([existing.id]),
+            Some(&FxHashSet::from_iter([existing.id])),
             "2026-05-19T10:00:00Z".parse().unwrap(),
         )
         .unwrap_err();
@@ -464,7 +526,7 @@ mod tests {
         let updates = prepare_claim_updates(
             vec![draft],
             &local,
-            &FxHashSet::from_iter([replacement_claim.clone()]),
+            Some(&FxHashSet::from_iter([replacement_claim.clone()])),
             now,
         )
         .unwrap();
@@ -580,7 +642,7 @@ mod tests {
 
         let disputes = prepare_disputes(
             drafts,
-            &allowed_for_refs,
+            Some(&allowed_for_refs),
             &reporter,
             "2026-05-18T00:00:00Z".parse().unwrap(),
         )

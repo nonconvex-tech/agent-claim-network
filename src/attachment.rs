@@ -13,7 +13,8 @@ use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
 use crate::config::{
-    AttachmentConfig, DEFAULT_ATTACHMENT_MAX_FILES_PER_TURN, DEFAULT_ATTACHMENT_MAX_FILE_BYTES,
+    AttachmentConfig, ToolConfig, DEFAULT_ATTACHMENT_MAX_FILES_PER_TURN,
+    DEFAULT_ATTACHMENT_MAX_FILE_BYTES, DEFAULT_FILE_READ_MAX_CHARS,
 };
 
 /// 图片规格化后的最大边长（像素）。协议内部不变量，刻意不暴露为配置。
@@ -26,6 +27,8 @@ pub struct AttachmentLimits {
     pub enabled: bool,
     pub max_file_bytes: u64,
     pub max_files_per_turn: usize,
+    /// 单个 `@` 文本文件可内联到 provider 请求中的最大 Unicode 字符数。
+    pub max_text_chars: usize,
 }
 
 impl Default for AttachmentLimits {
@@ -34,6 +37,7 @@ impl Default for AttachmentLimits {
             enabled: true,
             max_file_bytes: DEFAULT_ATTACHMENT_MAX_FILE_BYTES,
             max_files_per_turn: DEFAULT_ATTACHMENT_MAX_FILES_PER_TURN,
+            max_text_chars: DEFAULT_FILE_READ_MAX_CHARS,
         }
     }
 }
@@ -44,6 +48,19 @@ impl From<&AttachmentConfig> for AttachmentLimits {
             enabled: cfg.enabled,
             max_file_bytes: cfg.max_file_bytes,
             max_files_per_turn: cfg.max_files_per_turn,
+            max_text_chars: DEFAULT_FILE_READ_MAX_CHARS,
+        }
+    }
+}
+
+impl AttachmentLimits {
+    /// 将附件媒体限制与 `file_read` 单页字符限制装配成统一运行时限制。
+    pub fn from_configs(attachment: &AttachmentConfig, tool: &ToolConfig) -> Self {
+        Self {
+            enabled: attachment.enabled,
+            max_file_bytes: attachment.max_file_bytes,
+            max_files_per_turn: attachment.max_files_per_turn,
+            max_text_chars: tool.file_read_max_chars,
         }
     }
 }
@@ -104,7 +121,7 @@ pub enum AttachmentError {
     NotUtf8(String),
     #[error("单轮附件数量超限: {actual} 个，最多 {limit} 个")]
     TooManyFiles { actual: usize, limit: usize },
-    #[error("受保护的 memory 文件必须通过 memory 工具访问: {0}")]
+    #[error("agent 私有受保护文件不能作为附件访问: {0}")]
     ProtectedMemoryPath(String),
     #[error("附件处理任务失败: {0}")]
     Task(String),
@@ -164,19 +181,22 @@ pub fn attachment_kind_for_path(path: &Path) -> AttachmentKind {
     }
 }
 
-/// 受保护的 memory 文件（`memories/MEMORY.md` / `memories/USER.md`）只允许
-/// memory 工具访问，附件与 file_read 一律拒绝。判定是词法级的（先消解 `..`）。
+/// 受保护的 memory 文件（`memories/MEMORY.md` / `memories/USER.md`）不允许附件与
+/// file_read 访问。启用 memory 子系统时另有专用工具访问；关闭时文件仍受保护。
+/// 判定先消解 `..`，固定名称忽略 ASCII 大小写。
 pub fn is_protected_memory_path(path: &Path) -> bool {
     let normalized = normalize_path_lexically(path);
     let is_memory_file = normalized
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "MEMORY.md" || name == "USER.md");
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("MEMORY.md") || name.eq_ignore_ascii_case("USER.md")
+        });
     let under_memories_dir = normalized
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "memories");
+        .is_some_and(|name| name.eq_ignore_ascii_case("memories"));
     is_memory_file && under_memories_dir
 }
 
@@ -477,6 +497,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn text_attachment_limit_reuses_file_read_max_chars() {
+        let attachment = AttachmentConfig::default();
+        let tool = ToolConfig {
+            file_read_max_chars: 17,
+            ..ToolConfig::default()
+        };
+
+        let limits = AttachmentLimits::from_configs(&attachment, &tool);
+
+        assert_eq!(limits.max_text_chars, 17);
+    }
+
     #[tokio::test]
     async fn normalize_image_detects_media_type_from_content_not_extension() {
         let media = normalize_image_attachment(tiny_png_bytes(), "fake.jpg")
@@ -512,6 +545,7 @@ mod tests {
             enabled: true,
             max_file_bytes: 1,
             max_files_per_turn: 5,
+            ..AttachmentLimits::default()
         };
         let err = normalize_image_attachment_with_limits(
             wide_png_bytes(IMAGE_MAX_EDGE_PX + 100),
@@ -555,6 +589,7 @@ mod tests {
             enabled: true,
             max_file_bytes: 16,
             max_files_per_turn: 5,
+            ..AttachmentLimits::default()
         };
         assert!(matches!(
             read_attachment(&path, &limits).await,
@@ -622,6 +657,12 @@ mod tests {
         )));
         assert!(is_protected_memory_path(Path::new(
             "agent-a/memories/sub/../USER.md"
+        )));
+        assert!(is_protected_memory_path(Path::new(
+            "agent-a/memories/memory.md"
+        )));
+        assert!(is_protected_memory_path(Path::new(
+            "agent-a/MEMORIES/User.Md"
         )));
         assert!(!is_protected_memory_path(Path::new("agent-a/MEMORY.md")));
 

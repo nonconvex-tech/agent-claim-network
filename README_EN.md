@@ -12,13 +12,15 @@
 <p align="center">
   <img alt="license: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg">
   <img alt="rust 1.90" src="https://img.shields.io/badge/rust-1.90-orange.svg">
-  <img alt="version 0.2.1" src="https://img.shields.io/badge/version-0.2.1-brightgreen.svg">
+  <img alt="version 0.3.3" src="https://img.shields.io/badge/version-0.3.3-brightgreen.svg">
   <a href="README.md"><img alt="Chinese README" src="https://img.shields.io/badge/README-简体中文-blue.svg"></a>
 </p>
 
 <p align="center">
   <a href="#introduction">Introduction</a> ·
+  <a href="#deepseek-harness-plugin">DSH Plugin</a> ·
   <a href="#capabilities">Capabilities</a> ·
+  <a href="#deepswe-evaluation">DeepSWE Evaluation</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#memory-and-claims">Memory and Claims</a> ·
   <a href="#team-mode">Team Mode</a> ·
@@ -33,7 +35,7 @@
 
 In this demo, the current Agent notices that revenue from the western region has not yet been filled into the sales details. It first queries the team Router and finds two reusable Claims produced by another Agent: the data is only complete after 09:30, and totals containing missing fields must be marked as provisional. It then updates the daily report according to those shared conventions and displays the file diff.
 
-To explore the team collaboration interface, open the [Web UI preview](https://ftshare-lab.github.io/agent-claim-network/); it uses a mock server and fictional data.
+To explore the team collaboration interface, open the [Web UI preview](https://nonconvex-tech.github.io/agent-claim-network/); it uses a mock server and fictional data.
 
 ## Introduction
 
@@ -43,8 +45,11 @@ Claims add another layer. When ACN compacts context or closes a session, it revi
 
 Router and Maintainer are separate executables included in this repository and can be deployed when needed. Leaving both endpoints empty enables standalone mode: all local assistant capabilities remain available, but ACN does not connect to team services.
 
-> [!WARNING]
-> ACN executes commands and reads or writes files on your machine. It is **not a sandbox**. Stdio MCP servers also inherit the permissions of the ACN process. Use ACN only in trusted working directories and connect only trusted tools.
+## DeepSeek Harness Plugin
+
+If you use [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), the [ACN plugin](https://github.com/nonconvex-tech/dsh-plugin-acn) lets you accumulate and reuse Claims across sessions and share experience with your team. In DSH, open **Plugins → Add Plugin**, enter [`@ftai/dsh-plugin-acn`](https://www.npmjs.com/package/@ftai/dsh-plugin-acn), then install and enable it. See the [plugin user guide](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/user_guide.md) for setup instructions.
+
+The plugin provides the Agent-side functionality. For team use, your team deploys Router and Maintainer separately; standalone use does not require team services. The plugin does not manage private Memory. It supports Apple Silicon Macs running macOS 13 or later and Windows; see the [compatibility documentation](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/dsh-compat.md) for details.
 
 ## Capabilities
 
@@ -56,9 +61,31 @@ Router and Maintainer are separate executables included in this repository and c
 - Move post-session review to the background after `/exit`, returning the terminal immediately
 - Run subagents in parallel, with creation, waiting, steering, and progress inspection available in the TUI
 - Support MCP (stdio / Streamable HTTP, with in-process shared connections) and Skills (explicitly injected with `/skill-name`)
-- Support Anthropic and OpenAI-compatible providers for the main conversation; interrupted streaming automatically retries in non-streaming mode
+- Support Anthropic Messages, OpenAI-compatible Chat Completions, and Responses for the main conversation; interrupted streaming automatically retries in non-streaming mode within the same protocol
 
 See the [User Guide](docs/user_guide.md) for detailed interaction behavior.
+
+## DeepSWE Evaluation
+
+The evaluation design, results, and tools for reproducing the runs, based on **[ACN v0.2.5](https://github.com/nonconvex-tech/agent-claim-network/releases/tag/v0.2.5)**, are open source in [acn-deepswe-eval](https://github.com/nonconvex-tech/acn-deepswe-eval). The evaluation uses real software engineering tasks from DeepSWE v1.1 to examine ACN's independent problem-solving ability and whether Claims produced by one Agent can help a fresh Agent pass more tasks with fewer model interactions.
+
+For each task, one Agent first solves it independently and produces Claims. Three fresh Agents then tackle the same task under three settings: **no Claims, on-demand Claim retrieval, and full Claim text injected into the initial context**.
+
+Key results:
+
+- **On-demand Claim reuse passes 10 more tasks.** In the 111-task main experiment using DeepSeek-V4.1-Flash, the on-demand group passed **73/111 (65.77%)**, compared with **63/111 (56.76%)** for the no-Claim group: an increase of **9.0 percentage points** and the highest pass rate among all four groups.
+- **More tasks passed with fewer model interactions.** In the same experiment, the on-demand group used **15.9%** fewer input tokens, **10.3%** fewer model requests, and **3.7%** fewer output tokens. These figures compare the subsequent solving groups and exclude the cost of the preceding Agent's Claim generation.
+
+Results for all four groups in the main experiment (DeepSeek-V4.1-Flash, 111 tasks, Claim quality gating enabled, scored by Pier pass):
+
+| Group | Passed | Input tokens | Output tokens | Model requests | Requests per task |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial solver and Claim producer (`A`) | 72/111 (64.86%) | 2,183,995,907 | 18,908,933 | 13,221 | 119.1 |
+| No Claims (`B_empty`) | 63/111 (56.76%) | 2,290,656,202 | 19,728,252 | 13,532 | 121.9 |
+| On-demand Claim retrieval (`B_claim`) | **73/111 (65.77%)** | **1,927,317,486** | **19,002,375** | **12,141** | **109.4** |
+| Full Claims injected into the initial context (`B_forced_claim`) | 65/111 (58.56%) | 1,893,296,192 | 18,986,467 | 12,124 | 109.2 |
+
+See the [evaluation report](https://github.com/nonconvex-tech/acn-deepswe-eval#readme) for the full comparisons, subgroup results, and experimental limitations, and the [methodology](https://github.com/nonconvex-tech/acn-deepswe-eval/blob/main/docs/methodology.md) for isolation and reproduction details.
 
 ## Quick Start
 
@@ -75,22 +102,22 @@ The Linux release targets x86_64 distributions with a compatible glibc; other di
 The recommended installation method is Homebrew:
 
 ```bash
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 ```
-
-Linux users must first install Homebrew by following [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux), or download the GNU/Linux archive directly from [GitHub Releases](https://github.com/FTShare-Lab/agent-claim-network/releases).
 
 This installs `acn`, `acn-router`, `acn-maintainer`, and the Maintainer Workbench. To upgrade later:
 
 ```bash
 brew update
-brew upgrade acn
+brew upgrade nonconvex-tech/tap/acn
 ```
+
+If you installed ACN from the old tap, upgrading by its old name can report “formula not found” even after the tap has moved. Run `brew update` first, then use the upgrade command above. No reinstall is needed.
 
 To build from source instead:
 
 ```bash
-git clone https://github.com/FTShare-Lab/agent-claim-network.git
+git clone https://github.com/nonconvex-tech/agent-claim-network.git
 cd agent-claim-network
 cargo install --path . --bins --force
 ```
@@ -120,11 +147,14 @@ maintainer_endpoint = ""         # leave both empty for standalone mode
 router_endpoint = ""
 
 [agent.llm]
-provider = "openai_compatible_chat"
+provider = "openai_responses"
 endpoint = "https://your-llm-endpoint/v1"
 model = "your-model"
 api_key_env = "ACN_LLM_API_KEY"  # environment variable name
 ```
+
+> [!NOTE]
+> `openai_responses` supports private Reasoning persistence and replay across consecutive turns using the same model. The TUI currently displays only the final answer; step-by-step Reasoning display will be supported in the future.
 
 An `upstream` is one Agent-side configuration containing its identity, team endpoints, and local data directory. Leaving both team endpoints empty selects standalone mode, with no connection to Router or Maintainer.
 
@@ -136,7 +166,7 @@ cd /path/to/workspace
 acn
 ```
 
-The directory in which ACN starts becomes the working directory and the cwd for tools and `!commands`. In the TUI, use `/help` to see available commands. Common controls include `Enter` to send, `Shift+Enter` for a new line, `Ctrl+Enter` to steer an active turn, and `/exit` to close the session.
+The directory in which ACN starts becomes the working directory and the cwd for tools and `!commands`. In the TUI, use `/help` to see available commands. Common controls include `Enter` to send, `Shift+Enter` for a new line, `Ctrl+Enter` to steer an active turn, `/new` to create and switch to a new session, `/resume` to switch to a previous session, and `/exit` to close the session.
 
 <details>
 <summary><b>Use the Anthropic protocol</b></summary>
@@ -146,11 +176,27 @@ The directory in which ACN starts becomes the working directory and the cwd for 
 provider = "anthropic"
 endpoint = "https://your-llm-endpoint"
 model = "your-model"
-reasoning_effort = "none"                # none | low | medium | high | xhigh | max
+anthropic_thinking = "auto"              # auto | enabled | adaptive | disabled
+# anthropic_thinking_budget_tokens = 4096 # optional when enabled
 api_key_env = "ACN_LLM_API_KEY"
 ```
 
-`reasoning_effort` is sent using the corresponding protocol field. ACN does not check whether the selected model supports it.
+Agent, Router, and Maintainer share the same `reasoning_effort` semantics: omitting it leaves the parameter out of the request and uses the upstream default; explicit `none` requests thinking to be disabled. For Anthropic, `none` maps to `thinking.type = "disabled"` and takes precedence over `anthropic_thinking`; other levels are sent as `output_config.effort`.
+
+</details>
+
+<details>
+<summary><b>Use the OpenAI Chat protocol</b></summary>
+
+```toml
+[agent.llm]
+provider = "openai_chat"
+endpoint = "https://your-llm-endpoint/v1"
+model = "your-model"
+api_key_env = "ACN_LLM_API_KEY"
+```
+
+`openai_chat` is intended for compatible services that expose only Chat Completions, but it discards provider-specific Reasoning fields. Use `openai_responses` or `anthropic` when the model requires Reasoning to be replayed in later requests or tool round trips.
 
 </details>
 
@@ -182,14 +228,15 @@ acn session cleanup --apply
 
 acn supervisor status
 acn supervisor jobs
+acn supervisor retry session_1234abcd
 
 acn mcp list
-acn mcp add / add-json / remove / enable / disable / status
+acn mcp add / add-json / remove / enable / disable / login / logout / status
 
 acn update
 ```
 
-If ACN was started with a custom `--config` or `--upstream`, pass the same option when inspecting the supervisor.
+If ACN was started with a custom `--config` or `--upstream`, pass the same option when managing the supervisor. ACN identifies the supervisor environment using the effective configuration, upstream, and the credential fingerprint required for finalization. When any of these changes, the next launch safely takes over the previous supervisor and continues unfinished finalize jobs in the new environment. Sessions marked `Finalizing` can usually be resumed directly; if another foreground process is still finishing the session, follow the prompt and try again later. For maintenance, `acn supervisor retry <session_id>` can also accept the job ID shown by `jobs`.
 
 </details>
 
@@ -201,10 +248,11 @@ If ACN was started with a custom `--config` or `--upstream`, pass the same optio
 | `/help` | Show help |
 | `/compact` | Compact context |
 | `/copy` | Copy the most recent response |
-| `/inbox` | Sync team messages (reports an unconfigured service in standalone mode) |
+| `/inbox` | Sync and process inbox messages |
 | `/mcp` | Show MCP status and tools |
+| `/new` | Create and switch to a new session |
 | `/ps` | Show background processes |
-| `/resume` | Select a previous session |
+| `/resume` | Select and switch to a previous session |
 | `/skills` | Show available Skills |
 | `/subagents` | Show subagents |
 | `/exit` | End the session |
@@ -258,7 +306,7 @@ acn --upstream team
 
 After switching to team mode, only newly created Claims are synchronized. Historical Claims from standalone mode are not uploaded automatically.
 
-Over time, Claims can cite one another. Conflicting judgments are not forcibly merged into a single conclusion; ACN instead records a dispute for later review. Maintainer's management console exposes the overall team state.
+Over time, Claims can cite one another. Conflicting judgments are recorded as Disputes, which Maintainer can analyze and resolve automatically or leave for human review. Maintainer's management console shows the overall team state.
 
 The team has no central “truth” that can be forced into every Agent. Policies and Claims from other Agents are inputs. They become an Agent's own judgments only after that Agent actively adopts them in its own context, and different Agents may internalize them differently.
 
@@ -272,20 +320,35 @@ The team has no central “truth” that can be forced into every Agent. Policie
   <sub>How Claims are discovered and reused in team mode, and how Disputes flow back for review.</sub>
 </p>
 
+### Maintainer Auto-Arbitration
+
+When team Claims disagree, Maintainer can analyze the related Claims, source evidence, and team policies. If the analysis passes and the evidence has not changed, it can adopt a formal resolution automatically. Disputes with insufficient evidence remain open for human review.
+
+Auto-arbitration is disabled by default and requires its own model configuration. Choose manually initiated analysis (`manual`), automatic analysis with human adoption (`shadow`), or automatic analysis and adoption (`auto`). Start with `shadow` to evaluate the results.
+
+Resolutions send update suggestions to the relevant Agents, each of which decides how to change its own Claims. The console shows the analysis evidence, resolution, delivery status, and subsequent changes. See the [Maintainer Auto-Arbitration Guide (Chinese)](docs/maintainer_auto_arbitration.md) for configuration, usage, and a demo.
+
 <details>
 <summary><b>Deploy Router and Maintainer</b></summary>
 
-Both are separate binaries in this repository and can use the same configuration file:
+The Homebrew installation includes both `acn-router` and `acn-maintainer`. Start them in separate terminals; they can use the same configuration file:
 
 ```bash
-cargo run --bin acn-router     -- --config /path/to/config.toml
-cargo run --bin acn-maintainer -- --config /path/to/config.toml
+acn-router --config /path/to/config.toml
+acn-maintainer --config /path/to/config.toml
 ```
 
-The commands above are sufficient for local evaluation. For long-running team deployments, add `--release` for slower compilation but lower runtime overhead and smaller binaries. Router and Maintainer may be deployed separately as long as every Agent can reach both endpoints.
+To run from source, use these commands from the repository directory:
+
+```bash
+cargo run --release --bin acn-router     -- --config /path/to/config.toml
+cargo run --release --bin acn-maintainer -- --config /path/to/config.toml
+```
+
+Deploy Router and Maintainer on the same machine and use the same ACN data directory. Router reads the Claims and dispute records saved by Maintainer. Agents can run on other machines as long as they can reach both service endpoints.
 
 - **Router**: retrieves team Claims and related disputes by scope or semantic similarity. It helps discover information but does not decide what is correct.
-- **Maintainer**: receives Claim mirrors and disputes, publishes policies, scans for stale information, and delivers suggestions to each Agent's inbox.
+- **Maintainer**: receives Claim mirrors and disputes, publishes policies, manages stale knowledge, and can optionally use an independent LLM to analyze conflicts and resolve them.
 
 Maintainer also includes a web management console at `/app` by default, covering agents, claims, disputes, policies, sweeps, Router queries, audit records, and team keys. See the [Frontend Guide](frontend/README.md) for build instructions.
 
@@ -336,6 +399,7 @@ Private Agent data is stored under `~/.acn` by default and separated by the sele
 
 - [User Guide](docs/user_guide.md)
 - [Configuration Parameters](docs/config_parameters.md)
+- [Maintainer Auto-Arbitration (Chinese)](docs/maintainer_auto_arbitration.md)
 - [Architecture](docs/architecture.md)
 - [Core Behavior and Data Boundaries](docs/core_behavior.md)
 - [Memory Design](docs/memory_design.md)

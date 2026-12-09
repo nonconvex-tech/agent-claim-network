@@ -14,6 +14,14 @@ use crate::config::PromptConfig;
 const BUNDLED_PROMPT_ROOT_LABEL: &str = "<bundled-prompts>";
 const BUNDLED_TEMPLATES: &[(&str, &str)] = &[
     (
+        "dream_compaction.j2",
+        include_str!("../../prompts/dream_compaction.j2"),
+    ),
+    (
+        "claim_dream.j2",
+        include_str!("../../prompts/claim_dream.j2"),
+    ),
+    (
         "agent_system.j2",
         include_str!("../../prompts/agent_system.j2"),
     ),
@@ -24,6 +32,14 @@ const BUNDLED_TEMPLATES: &[(&str, &str)] = &[
     (
         "inbox_policy_update_internalize.j2",
         include_str!("../../prompts/inbox_policy_update_internalize.j2"),
+    ),
+    (
+        "maintainer_arbitration_proposal.j2",
+        include_str!("../../prompts/maintainer_arbitration_proposal.j2"),
+    ),
+    (
+        "maintainer_arbitration_verification.j2",
+        include_str!("../../prompts/maintainer_arbitration_verification.j2"),
     ),
     (
         "memory_review_system.j2",
@@ -164,6 +180,20 @@ impl PromptRegistry {
     pub fn validate_renderable(&self, names: &[&str]) -> Result<(), PromptError> {
         for name in names {
             match *name {
+                "agent_system" => self.render(
+                    name,
+                    minijinja::context! {
+                        agent_id => "agent-a",
+                        memory_enabled => true,
+                        memory_md => "agent memory",
+                        user_md => "user profile",
+                        local_claims_snapshot => "local claims",
+                        router_scopes_overview => "router overview",
+                        available_skills => Vec::<serde_json::Value>::new(),
+                        subagent_max_concurrent => 6usize,
+                        file_edit_authority_enabled => true,
+                    },
+                )?,
                 "session_compaction" => self.render(
                     name,
                     minijinja::context! {
@@ -182,6 +212,12 @@ impl PromptRegistry {
                         user_md => "user profile",
                     },
                 )?,
+                "session_recap" => self.render(
+                    name,
+                    minijinja::context! {
+                        memory_enabled => true,
+                    },
+                )?,
                 "subagents_system" => self.render(
                     name,
                     minijinja::context! {
@@ -192,6 +228,8 @@ impl PromptRegistry {
                         title => "test delegation",
                         role => "test verifier",
                         runtime_context => "runtime context",
+                        memory_enabled => true,
+                        file_edit_authority_enabled => true,
                     },
                 )?,
                 "subagents_compaction" => self.render(
@@ -215,11 +253,13 @@ mod tests {
     #[derive(Serialize)]
     struct AgentSystemTestContext<'a> {
         agent_id: &'a str,
+        memory_enabled: bool,
         memory_md: &'a str,
         user_md: &'a str,
         local_claims_snapshot: &'a str,
         available_skills: Vec<AgentSystemSkillContext<'a>>,
         subagent_max_concurrent: usize,
+        file_edit_authority_enabled: bool,
     }
 
     #[derive(Serialize)]
@@ -229,18 +269,29 @@ mod tests {
         spec_path: &'a str,
     }
 
-    fn agent_system_test_context() -> AgentSystemTestContext<'static> {
+    fn agent_system_test_context(
+        file_edit_authority_enabled: bool,
+    ) -> AgentSystemTestContext<'static> {
+        agent_system_test_context_with_memory(true, file_edit_authority_enabled)
+    }
+
+    fn agent_system_test_context_with_memory(
+        memory_enabled: bool,
+        file_edit_authority_enabled: bool,
+    ) -> AgentSystemTestContext<'static> {
         AgentSystemTestContext {
             agent_id: "agent-a",
+            memory_enabled,
             memory_md: "agent memory",
             user_md: "user profile",
-            local_claims_snapshot: "以下是当前 agent 已内化且仍有效的 self claims 快照，不是团队真理；当任务涉及团队共享知识、复用或冲突时，仍应 consult_router。\n\n```jsonl\n{\"id\":\"claim_1234abcd\",\"name\":\"claim name\",\"scope\":\"scope/a\",\"statement\":\"statement\",\"status\":\"active\",\"confidence\":\"high\",\"created_at\":\"2026-05-20T00:00:00Z\"}\n```",
+            local_claims_snapshot: "```json\n{\"items\":[{\"id\":\"claim_1234abcd\",\"name\":{\"text\":\"claim_name\",\"truncated\":false},\"scope\":{\"text\":\"scope/a\",\"truncated\":false},\"status\":\"active\",\"confidence\":\"high\",\"updated_at\":\"2026-05-20T00:00:00Z\"}],\"offset\":0,\"limit\":20,\"omitted\":0,\"next_offset\":null}\n```",
             available_skills: vec![AgentSystemSkillContext {
                 name: "consult_router",
                 description: "根据 claim 候选判断是否继续查询 router",
                 spec_path: "<acn_home>/skills/consult_router/SKILL.md",
             }],
             subagent_max_concurrent: 7,
+            file_edit_authority_enabled,
         }
     }
 
@@ -330,7 +381,7 @@ mod tests {
             );
 
             let out = if name == "agent_system" {
-                reg.render(name, agent_system_test_context()).unwrap()
+                reg.render(name, agent_system_test_context(true)).unwrap()
             } else {
                 reg.render(name, ()).unwrap()
             };
@@ -347,11 +398,31 @@ mod tests {
     }
 
     #[test]
+    fn repository_claim_guidance_prioritizes_reusable_decisions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let out = reg.render("what_is_claim", ()).unwrap();
+
+        assert!(out.contains(
+            "优先保留会显著影响未来决策、任务成败，或减少高成本重复探索的非显而易见结论"
+        ));
+        assert!(out.contains("关键约束、不变量和决策边界的完整判断"));
+        assert!(out.contains("适用条件、限定或因果依据"));
+        assert!(out.contains("才适合单独成为 claim"));
+        assert!(out.contains("不要把多个彼此无关的判断强行合并"));
+        assert!(out.contains("架构关系背后的因果判断"));
+        assert!(out.contains("重要成功或失败路径"));
+        assert!(out.contains("适用条件、因果解释和行动含义"));
+        assert!(out.contains("搜索顺序、命令流水、一次性错误或未验证猜测"));
+        assert!(out.contains("不能单独证明一条 claim 应为 `high`"));
+    }
+
+    #[test]
     fn repository_agent_system_mentions_skills_as_protocol() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
         let reg = PromptRegistry::new(&root).unwrap();
         let out = reg
-            .render("agent_system", agent_system_test_context())
+            .render("agent_system", agent_system_test_context(true))
             .unwrap();
         assert!(out.contains("agent-a"));
         assert!(out.contains("agent memory"));
@@ -388,9 +459,12 @@ mod tests {
         assert!(!out.contains("# 你看到的输入"));
         assert!(!out.contains("available_skills：当前工作区内可用"));
         assert!(out.contains("router scope overview 快照"));
-        assert!(out.contains("# 你的自有 claims 快照"));
-        assert!(out.contains("self claims 快照"));
-        assert!(out.contains("```jsonl"));
+        assert!(out.contains("# 你的自有 claims 目录"));
+        assert!(out.contains("expected_revision"));
+        assert!(out.contains("不包含当时 claim 的版本快照"));
+        assert!(out.contains("不包含判断正文或证据"));
+        assert!(out.contains("```json"));
+        assert!(out.contains("\"items\""));
         assert!(out.contains("\"id\":\"claim_1234abcd\""));
         assert!(out.contains("candidate_claims"));
         assert!(out.contains("disputes"));
@@ -405,6 +479,27 @@ mod tests {
         assert!(out.contains("2000 个中文字符或 120 行以内"));
         assert!(out.contains("更长内容按章节分段 append"));
         assert!(out.contains("避免把大段正文一次性塞进 `file_write.content`"));
+    }
+
+    #[test]
+    fn repository_agent_system_uses_runtime_context_for_relative_dates_and_claim_reads() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let out = reg
+            .render("agent_system", agent_system_test_context(true))
+            .unwrap();
+
+        assert!(out.contains("以最新 runtime context 为基准"));
+        assert!(out.contains("不要仅为确认其中已有的日期、星期或时区而调用 `code_run`"));
+        assert!(out.contains("runtime context 不提供小时、分钟或秒"));
+        assert!(out.contains("应直接查证相关事实来源，而不是先机械查询系统时间"));
+        assert!(!out.contains("本 prompt 不提供可靠的当前日期"));
+        assert!(!out.contains("务必先单独使用 `code_run` 获取当前时间与时区"));
+        assert!(out.contains("才用 `claim` 的 `action=\"read\"`"));
+        assert!(out.contains("基线不限于目录展示的条目"));
+        assert!(out.contains("包括前台修订"));
+        assert!(!out.contains("`read_claim`"));
+        assert!(!out.contains("`read_trace`"));
     }
 
     #[test]
@@ -434,6 +529,55 @@ mod tests {
     }
 
     #[test]
+    fn disabled_memory_is_omitted_from_agent_and_recap_prompts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let agent = reg
+            .render(
+                "agent_system",
+                agent_system_test_context_with_memory(false, true),
+            )
+            .unwrap();
+        let recap = reg
+            .render(
+                "session_recap",
+                minijinja::context! { memory_enabled => false },
+            )
+            .unwrap();
+        let subagent = reg
+            .render(
+                "subagents_system",
+                minijinja::context! {
+                    subagent_id => "subagent_1234abcd",
+                    parent_session_id => "session_parent",
+                    parent_turn_id => "turn_parent",
+                    owner_agent_id => "agent-a",
+                    title => "worker",
+                    role => "implementer",
+                    runtime_context => "workspace=/tmp/acn",
+                    memory_enabled => false,
+                    file_edit_authority_enabled => true,
+                },
+            )
+            .unwrap();
+        let enabled_recap = reg
+            .render(
+                "session_recap",
+                minijinja::context! { memory_enabled => true },
+            )
+            .unwrap();
+
+        assert!(!agent.to_ascii_lowercase().contains("memory"));
+        assert!(!agent.contains("agent memory"));
+        assert!(!agent.contains("user profile"));
+        assert!(!recap.to_ascii_lowercase().contains("memory"));
+        assert!(!subagent.to_ascii_lowercase().contains("memory"));
+        assert!(recap.contains("agent 私有用户画像、偏好与私密信息不得成为 claim/dispute"));
+        assert!(enabled_recap.contains("# persistent memory 边界"));
+        assert!(enabled_recap.contains("USER.md"));
+    }
+
+    #[test]
     fn repository_subagents_system_renders_subagent_identity_and_boundaries() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
         let reg = PromptRegistry::new(&root).unwrap();
@@ -448,6 +592,8 @@ mod tests {
                     title => "manual-happy-1",
                     role => "tui verifier",
                     runtime_context => "workspace=/tmp/acn",
+                    memory_enabled => true,
+                    file_edit_authority_enabled => true,
                 },
             )
             .unwrap();
@@ -484,6 +630,7 @@ mod tests {
                 "subagents_compaction",
                 minijinja::context! {
                     summary_max_chars => 1234usize,
+                    file_edit_authority_enabled => true,
                 },
             )
             .unwrap();
@@ -492,22 +639,40 @@ mod tests {
         assert!(out.contains("\"summary\""));
         assert!(out.contains("1234"));
         assert!(out.contains("不要编造"));
+        assert!(out.contains("运行期修改许可"));
+        assert!(out.contains("required_read"));
     }
 
     #[test]
     fn repository_session_recap_reads_router_results_from_transcript() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
         let reg = PromptRegistry::new(&root).unwrap();
-        let out = reg.render("session_recap", ()).unwrap();
+        let out = reg
+            .render(
+                "session_recap",
+                minijinja::context! { memory_enabled => true },
+            )
+            .unwrap();
 
         assert!(out.contains("transcript 中可能包含 router 工具调用结果"));
         assert!(out.contains("candidate_claims"));
         assert!(out.contains("disputes"));
-        assert!(out.contains("transcript 中真实出现过的 claim id"));
+        assert!(out.contains("目录摘要中的 ID 仅供发现"));
+        assert!(out.contains("没有读取正文时，不能据此计入使用、来源或 dispute"));
         assert!(out.contains("\"updated_claims\""));
         assert!(out.contains("必须输出完整属性和 `status`"));
         assert!(out.contains("仍相关的来源 id 需要一并返回"));
         assert!(out.contains("后端也会忽略并把新 claim 初始化为 `active`"));
+        assert!(out.contains("# claim 提炼步骤"));
+        assert!(out.contains("关键决策节点"));
+        assert!(out.contains("不要把这些要素单独摘成缺少判断含义的碎片"));
+        assert!(out.contains("已显著消耗探索成本"));
+        assert!(out.contains("不要为了覆盖清单而为每一类凑 claim"));
+        assert!(out.contains("经证据支持的可复用失败机制、约束或决策规则可以成为 claim"));
+        assert!(!out.contains("如果某条临时结果"));
+        assert!(out.contains("反斜杠写成 `\\\\`"));
+        assert!(out.contains("换行写成 `\\n`"));
+        assert!(out.contains("U+0000–U+001F"));
         assert!(!out.contains("`router_context`："));
         assert!(!out.contains("router_context.candidate_claims"));
         assert!(!out.contains("transcript、router_context 或 local_claims"));
@@ -530,6 +695,223 @@ mod tests {
     }
 
     #[test]
+    fn repository_policy_inbox_prompt_rejects_resolved_or_deprecated_disputes() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let prompt = reg.render("inbox_policy_update_internalize", ()).unwrap();
+
+        assert!(prompt.contains("推演最终 Claim 状态"));
+        assert!(prompt.contains("仍有至少两条非 deprecated Claim"));
+        assert!(prompt.contains("policy 本身不足以判断"));
+        assert!(prompt.contains("不得再为新旧表达创建 Dispute"));
+        assert!(prompt.contains("deprecated Claim 不能成为新 Dispute 的 direct Claim"));
+    }
+
+    #[test]
+    fn repository_claim_attribute_update_prompt_defines_unified_batch_context() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let prompt = reg
+            .render("inbox_claim_attribute_update_internalize", ())
+            .unwrap();
+
+        for field in [
+            "claim_attribute_updates",
+            "conclusion",
+            "resolution",
+            "dispute",
+            "local_claims",
+            "direct_claims",
+        ] {
+            assert!(prompt.contains(field), "missing CAU field {field}");
+        }
+        assert!(prompt.contains("不读取 Memory、USER、session transcript 或工具上下文"));
+        assert!(prompt.contains("全部非 deprecated 本地 Claim"));
+        assert!(prompt.contains("即使其当前为 deprecated"));
+        assert!(prompt.contains("全部 direct Claim 冻结快照"));
+        assert!(prompt.contains("`updated_claims` 只能引用 `local_claims`"));
+        assert!(prompt.contains("非 direct 的非 deprecated 本地 Claim 同样可以在相关时原地更新"));
+        assert!(prompt.contains("仍可见、可修改并可恢复"));
+        assert!(prompt.contains("非直接 deprecated Claim 不可见"));
+        assert!(prompt.contains("仅仅选择不采纳 CAU 或 Resolution"));
+        assert!(prompt.contains("新的实质证据"));
+        assert!(prompt.contains("语义输入完全相同，不要重复创建"));
+        assert!(prompt.contains("按 inbox 先后顺序"));
+        assert!(prompt.contains("真正导致该变更的本批 CAU Policy ID"));
+        assert!(prompt.contains("不要把本批所有 Policy 机械附加"));
+    }
+
+    #[test]
+    fn repository_arbitration_prompts_prefer_minimal_knowledge_changes() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let prompt_context = minijinja::context! { confidence_threshold => 0.90 };
+        let proposal = reg
+            .render("maintainer_arbitration_proposal", &prompt_context)
+            .unwrap();
+        let verification = reg
+            .render("maintainer_arbitration_verification", &prompt_context)
+            .unwrap();
+        let inbox = reg
+            .render("inbox_claim_attribute_update_internalize", ())
+            .unwrap();
+
+        for prompt in [&proposal, &verification] {
+            assert!(prompt.contains("最小知识变更"));
+            assert!(prompt.contains("`coexist`"));
+            assert!(prompt.contains("`lifecycle_update`"));
+            assert!(prompt.contains("`conflict_resolved`"));
+            assert!(prompt.contains("`unresolved`"));
+            assert!(prompt.contains("原地更新"));
+            assert!(prompt.contains("创建重复 Claim"));
+        }
+        assert!(proposal.contains("不指示创建新 Claim"));
+        assert!(verification.contains("不能假设 Maintainer 看到了 holder 的完整本地知识"));
+        assert!(inbox.contains("以下最小知识变更顺序"));
+        assert!(inbox.contains("已有另一条等价、正确且非 deprecated 的本地 Claim"));
+        assert!(inbox.contains("不要创建重复 Claim"));
+        assert!(inbox.contains("优先原地更新这个 direct Claim"));
+        assert!(inbox.contains("独立、可复用知识单元时，才创建新 Claim"));
+        assert!(inbox.contains("可以不产生任何 Claim 变更"));
+    }
+
+    #[test]
+    fn repository_arbitration_prompts_define_governance_and_confidence_boundary() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let prompt_context = minijinja::context! { confidence_threshold => 0.91 };
+        let proposal = reg
+            .render("maintainer_arbitration_proposal", &prompt_context)
+            .unwrap();
+        let verification = reg
+            .render("maintainer_arbitration_verification", &prompt_context)
+            .unwrap();
+
+        for prompt in [&proposal, &verification] {
+            for input in [
+                "direct_claims",
+                "source_claims",
+                "router_candidate_claims",
+                "message_type=policy_update",
+            ] {
+                assert!(prompt.contains(input), "missing input boundary {input}");
+            }
+            for kind in [
+                "`coexist`",
+                "`lifecycle_update`",
+                "`conflict_resolved`",
+                "`unresolved`",
+            ] {
+                assert!(prompt.contains(kind), "missing resolution type {kind}");
+            }
+            for basis in [
+                "`direct_analysis`",
+                "`prior_resolution`",
+                "`policy`",
+                "`evidence`",
+                "`insufficient_evidence`",
+            ] {
+                assert!(prompt.contains(basis), "missing resolution basis {basis}");
+            }
+            for status in ["`active`", "`stale`", "`deprecated`"] {
+                assert!(prompt.contains(status), "missing claim status {status}");
+            }
+            assert!(prompt.contains("团队当前基线"));
+            assert!(prompt.contains("Node 18"));
+            assert!(prompt.contains("Node 22"));
+            assert!(prompt.contains("query v4"));
+            assert!(prompt.contains("硬编码"));
+            assert!(prompt.contains("0.91"));
+            assert!(prompt.contains("最弱环节原则"));
+            assert!(prompt.contains("0.00–0.49"));
+            assert!(prompt.contains("0.50–0.74"));
+            assert!(prompt.contains("0.75–门槛以下"));
+            assert!(prompt.contains("门槛–0.97"));
+            assert!(prompt.contains("0.98–1.00"));
+            assert!(prompt.contains("自动关闭"));
+            assert!(prompt.contains("missing evidence"));
+            assert!(prompt.contains("不得仅因输入出现风险相关关键词"));
+            assert!(prompt.contains("若补齐该证据"));
+            for core_field in [
+                "resolution_type",
+                "resolution_basis",
+                "conclusion",
+                "resolved assessment",
+            ] {
+                assert!(
+                    prompt.contains(core_field),
+                    "missing material-evidence field {core_field}"
+                );
+            }
+            for check in 1..=10 {
+                assert!(
+                    prompt.contains(&format!("{check}.")),
+                    "missing confidence check {check}"
+                );
+            }
+        }
+        assert!(proposal.contains("`human_review_reason` 只是可选的人工交接说明"));
+        assert!(proposal.contains("缺失不能让正确的 unresolved 变成技术失败"));
+        assert!(proposal.contains("`unresolved` 必须输出空的 `claim_assessments`"));
+        assert!(proposal.contains("不以 `stale` 或其他状态代替“等待人工”"));
+        assert!(proposal.contains("必须包含每个 direct Claim ID"));
+        assert!(proposal.contains("Policy 是主要依据时也不能省略 direct Claim"));
+        assert!(proposal.contains("unresolved 也必须引用承载证据缺口的 direct Claim"));
+        assert!(verification.contains("Proposal 是待审查对象，不是既定事实"));
+        assert!(verification.contains("不得照抄它的结论或 confidence"));
+        assert!(verification.contains("任一核心项目不同意"));
+        assert!(verification.contains("门槛+0.01"));
+        assert!(verification.contains("verdict 为 unresolved 时 `claim_assessments` 必须为 `[]`"));
+        assert!(verification.contains("evidence_refs 必须无重复并覆盖全部 direct Claim"));
+    }
+
+    #[test]
+    fn repository_arbitration_prompts_include_shared_domain_definitions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let claim_doc = fs::read_to_string(root.join("what_is_claim.j2")).unwrap();
+        let dispute_doc = fs::read_to_string(root.join("what_is_dispute.j2")).unwrap();
+        let policy_doc = fs::read_to_string(root.join("what_is_policy.j2")).unwrap();
+        let reg = PromptRegistry::new(&root).unwrap();
+        let bundled = PromptRegistry::bundled().unwrap();
+        let prompt_context = minijinja::context! { confidence_threshold => 0.90 };
+
+        for name in [
+            "maintainer_arbitration_proposal",
+            "maintainer_arbitration_verification",
+        ] {
+            let source = fs::read_to_string(root.join(format!("{name}.j2"))).unwrap();
+            for include in [
+                "what_is_claim.j2",
+                "what_is_dispute.j2",
+                "what_is_policy.j2",
+            ] {
+                assert!(
+                    source.contains(&format!("{{% include \"{include}\" %}}")),
+                    "{name} 应显式 include {include}"
+                );
+            }
+
+            let rendered = reg.render(name, &prompt_context).unwrap();
+            for definition in [&claim_doc, &dispute_doc, &policy_doc] {
+                assert!(
+                    rendered.contains(definition.trim()),
+                    "{name} 应包含统一领域定义"
+                );
+            }
+            assert!(!rendered.contains("{% include"));
+
+            let bundled_rendered = bundled.render(name, &prompt_context).unwrap();
+            for definition in [&claim_doc, &dispute_doc, &policy_doc] {
+                assert!(
+                    bundled_rendered.contains(definition.trim()),
+                    "bundled {name} 应包含统一领域定义"
+                );
+            }
+            assert!(!bundled_rendered.contains("{% include"));
+        }
+    }
+
+    #[test]
     fn repository_session_compaction_renders_summary_limit() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
         let reg = PromptRegistry::new(&root).unwrap();
@@ -542,12 +924,66 @@ mod tests {
                     "end_index": 2,
                     "prior_summary": null,
                     "summary_max_chars": 1234,
+                    "file_edit_authority_enabled": true,
                 }),
             )
             .unwrap();
 
         assert!(out.contains("不超过 1234 个字符"));
         assert!(out.contains("选择性保留"));
+        assert!(out.contains("反斜杠写成 `\\\\`"));
+        assert!(out.contains("换行写成 `\\n`"));
+        assert!(out.contains("U+0000–U+001F"));
+        assert!(out.contains("运行期修改许可"));
+        assert!(out.contains("required_read"));
         assert!(!out.contains("summary_max_chars"));
+    }
+
+    #[test]
+    fn file_edit_authority_guidance_is_omitted_when_disabled() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let reg = PromptRegistry::new(&root).unwrap();
+        let agent = reg
+            .render("agent_system", agent_system_test_context(false))
+            .unwrap();
+        let subagent = reg
+            .render(
+                "subagents_system",
+                minijinja::context! {
+                    subagent_id => "subagent_1234abcd",
+                    parent_session_id => "session_parent",
+                    parent_turn_id => "turn_parent",
+                    owner_agent_id => "agent-a",
+                    title => "worker",
+                    role => "implementer",
+                    runtime_context => "workspace=/tmp/acn",
+                    memory_enabled => true,
+                    file_edit_authority_enabled => false,
+                },
+            )
+            .unwrap();
+        let session_compaction = reg
+            .render(
+                "session_compaction",
+                minijinja::context! {
+                    summary_max_chars => 1234usize,
+                    file_edit_authority_enabled => false,
+                },
+            )
+            .unwrap();
+        let subagent_compaction = reg
+            .render(
+                "subagents_compaction",
+                minijinja::context! {
+                    summary_max_chars => 1234usize,
+                    file_edit_authority_enabled => false,
+                },
+            )
+            .unwrap();
+
+        for prompt in [agent, subagent, session_compaction, subagent_compaction] {
+            assert!(!prompt.contains("required_read"));
+            assert!(!prompt.contains("运行期修改许可"));
+        }
     }
 }

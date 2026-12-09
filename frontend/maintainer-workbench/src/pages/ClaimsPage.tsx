@@ -1,11 +1,14 @@
+import { useT } from '../i18n'
 import { useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router'
+import { useNavigate, useSearchParams } from 'react-router'
 
+import { ClaimDetails } from '../features/claims/ClaimDetails'
+import { matchesClaimFilters } from '../features/claims/filter'
+import { ClaimFilters } from '../features/claims/ClaimFilters'
 import { StatusBadge } from '../components/badges/StatusBadge'
 import { DataTable } from '../components/data-table/DataTable'
 import { DetailDrawer } from '../components/drawer/DetailDrawer'
-import { DetailTextBlock } from '../components/drawer/DetailTextBlock'
-import { FilterBar } from '../components/filters/FilterBar'
+import { DrawerSection } from '../components/drawer/DrawerSection'
 import { PaginationBar } from '../components/pagination/PaginationBar'
 import { useDisputesQuery } from '../features/disputes/hooks'
 import type { Dispute } from '../features/disputes/types'
@@ -47,13 +50,18 @@ type DrawerState = {
 const chipLinkClass = "rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-blue-700 transition hover:bg-blue-100"
 
 export function ClaimsPage() {
+  const t = useT()
+  const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const claimIdFromUrl = searchParams.get('claim_id')
   const { data = [], isLoading, error } = useClaimsQuery()
   const { data: disputes = [] } = useDisputesQuery()
   const [keyword, setKeyword] = useState('')
   const [agent, setAgent] = useState('all')
-  const [status, setStatus] = useState('all')
+  const statusFromUrl = searchParams.get('status')
+  const status = statusFromUrl && ['active', 'stale', 'deprecated'].includes(statusFromUrl)
+    ? statusFromUrl
+    : 'all'
   const [scope, setScope] = useState('')
   const [onlyDisputed, setOnlyDisputed] = useState(false)
   const [page, setPage] = useState(1)
@@ -76,13 +84,7 @@ export function ClaimsPage() {
   const filtered = useMemo(() => {
     return orderClaimsByStatusAndRecentChange(
       data.filter((row) => {
-        const haystack = `${row.claim.id} ${row.claim.name} ${row.claim.statement} ${row.claim.evidence_summary} ${row.claim.scope}`.toLowerCase()
-        if (keyword && !haystack.includes(keyword.toLowerCase())) return false
-        if (agent !== 'all' && row.claim.holder !== agent) return false
-        if (status !== 'all' && row.claim.status !== status) return false
-        if (scope && !row.claim.scope.toLowerCase().includes(scope.toLowerCase())) return false
-        if (onlyDisputed && row.open_dispute_ids.length === 0 && row.resolved_dispute_ids.length === 0) return false
-        return true
+        return matchesClaimFilters(row, { keyword, agent, status, scope, onlyDisputed })
       }),
     )
   }, [agent, data, keyword, onlyDisputed, scope, status])
@@ -91,6 +93,24 @@ export function ClaimsPage() {
 
   function openClaim(claimId: string) {
     setDrawerState({ current: { type: 'claim', id: claimId } })
+  }
+
+  function openSource(sourceId: string) {
+    if (sourceId.startsWith('policy_')) {
+      navigate(`/policies?policy_id=${encodeURIComponent(sourceId)}`)
+      return
+    }
+
+    setDrawerState((current) => {
+      const currentState = current ?? effectiveDrawerState
+      if (currentState?.current.type === 'claim' && currentState.current.id === sourceId) {
+        return currentState
+      }
+      return {
+        current: { type: 'claim', id: sourceId },
+        previous: currentState?.current,
+      }
+    })
   }
 
   function openDispute(disputeId: string) {
@@ -131,58 +151,42 @@ export function ClaimsPage() {
     setSearchParams(next, { replace: true })
   }
 
-  if (isLoading) return <div className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-500">Loading claims…</div>
+  if (isLoading) return <div className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-500">{t("Loading claims…")}</div>
   if (error) return <div className="rounded-lg border border-rose-200 bg-rose-50 p-6 text-sm text-rose-700">{String(error)}</div>
 
   return (
-    <PageContainer title="Claims" subtitle="Browse mirrored claims published across your agent network.">
-      <FilterBar>
-        <label className="space-y-1 text-xs text-slate-600">
-          <span className="font-medium text-slate-700">Search</span>
-          <input className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none" placeholder="id, statement, evidence, scope" value={keyword} onChange={(event) => { setKeyword(event.target.value); setPage(1) }} />
-        </label>
-        <label className="space-y-1 text-xs text-slate-600">
-          <span className="font-medium text-slate-700">Agent</span>
-          <select className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none" value={agent} onChange={(event) => { setAgent(event.target.value); setPage(1) }}>
-            <option value="all">All Agents</option>
-            {agents.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="space-y-1 text-xs text-slate-600">
-          <span className="font-medium text-slate-700">Status</span>
-          <select className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }}>
-            <option value="all">All Status</option>
-            <option value="active">Active</option>
-            <option value="stale">Stale</option>
-            <option value="deprecated">Deprecated</option>
-          </select>
-        </label>
-        <label className="space-y-1 text-xs text-slate-600">
-          <span className="font-medium text-slate-700">Scope</span>
-          <input className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none" placeholder="scope fragment" value={scope} onChange={(event) => { setScope(event.target.value); setPage(1) }} />
-        </label>
-      </FilterBar>
+    <PageContainer title={t("Claims")} subtitle={t("Browse mirrored claims published across your agent network.")}>
+      <ClaimFilters
+        filters={{ keyword, agent, status, scope, onlyDisputed }}
+        agents={agents}
+        onChange={(patch) => {
+          if (patch.keyword !== undefined) setKeyword(patch.keyword)
+          if (patch.agent !== undefined) setAgent(patch.agent)
+          if (patch.status !== undefined) {
+            const next = new URLSearchParams(searchParams)
+            if (patch.status === 'all') next.delete('status')
+            else next.set('status', patch.status)
+            setSearchParams(next)
+          }
+          if (patch.scope !== undefined) setScope(patch.scope)
+          setPage(1)
+        }}
+      />
 
       <section className="space-y-3">
         <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold tracking-tight text-slate-900">All Claims</h2>
+            <h2 className="text-sm font-semibold tracking-tight text-slate-900">{t("All Claims")}</h2>
             <StatusBadge tone="info">{filtered.length}</StatusBadge>
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-slate-600">
-            <input type="checkbox" checked={onlyDisputed} onChange={(event) => { setOnlyDisputed(event.target.checked); setPage(1) }} />
-            Only disputed claims
-          </label>
+            <input type="checkbox" checked={onlyDisputed} onChange={(event) => { setOnlyDisputed(event.target.checked); setPage(1) }} />{t("Only disputed claims")}</label>
         </div>
         <DataTable
           columns={[
             {
               key: 'claim',
-              header: 'Claim',
+              header: t("Claim"),
               render: (row: ClaimView) => (
                 <div>
                   <div className="font-medium text-slate-900">{row.claim.name}</div>
@@ -190,17 +194,17 @@ export function ClaimsPage() {
                 </div>
               ),
             },
-            { key: 'holder', header: 'Holder', render: (row: ClaimView) => <span className="font-mono text-xs">{row.claim.holder}</span> },
-            { key: 'status', header: 'Status', render: (row: ClaimView) => <StatusBadge>{row.claim.status}</StatusBadge> },
+            { key: 'holder', header: t("Holder"), render: (row: ClaimView) => <span className="font-mono text-xs">{row.claim.holder}</span> },
+            { key: 'status', header: t("Status"), render: (row: ClaimView) => <StatusBadge localizeStatus>{row.claim.status}</StatusBadge> },
             {
               key: 'scope',
-              header: 'Scope',
+              header: t("Scope"),
               mobileHidden: true,
               render: (row: ClaimView) => <div className="max-w-xs text-xs leading-5 text-slate-600">{row.claim.scope}</div>,
             },
             {
               key: 'disputes',
-              header: 'Related Disputes',
+              header: t("Related Disputes"),
               mobileHidden: true,
               render: (row: ClaimView) =>
                 row.open_dispute_ids.length || row.resolved_dispute_ids.length ? (
@@ -220,102 +224,54 @@ export function ClaimsPage() {
                     ))}
                   </div>
                 ) : (
-                  <span className="text-xs text-slate-500">No disputes</span>
+                  <span className="text-xs text-slate-500">{t("No disputes")}</span>
                 ),
             },
-            { key: 'created', header: 'Created At', render: (row: ClaimView) => <span className="font-mono text-xs">{formatDateTime(row.claim.created_at)}</span> },
-            { key: 'updated', header: 'Updated At', render: (row: ClaimView) => <span className="font-mono text-xs">{formatDateTime(row.claim.updated_at)}</span> },
-            { key: 'actions', header: 'Actions', mobileHidden: true, render: () => <span className="text-xs font-medium text-blue-700">View</span> },
+            { key: 'created', header: t("Created At"), render: (row: ClaimView) => <span className="font-mono text-xs">{formatDateTime(row.claim.created_at)}</span> },
+            { key: 'updated', header: t("Updated At"), render: (row: ClaimView) => <span className="font-mono text-xs">{formatDateTime(row.claim.updated_at)}</span> },
+            { key: 'actions', header: t("Actions"), mobileHidden: true, render: () => <span className="text-xs font-medium text-blue-700">{t("View")}</span> },
           ]}
           rows={pagedRows}
           getRowId={(row) => row.claim.id}
           onRowClick={(row) => openClaim(row.claim.id)}
-          emptyState="No claims matched the current filters."
+          emptyState={t("No claims matched the current filters.")}
         />
         <PaginationBar page={page} pageSize={pageSize} total={filtered.length} onPageChange={setPage} onPageSizeChange={(size) => { setPageSize(size); setPage(1) }} />
       </section>
 
       <DetailDrawer
+        footer={selectedClaim.data ? (
+          <button type="button" className="text-sm font-semibold text-blue-700" onClick={() => navigate(`/knowledge-tree?root_id=${encodeURIComponent(selectedClaim.data.claim.id)}`)}>{t("View claims flow")}</button>
+        ) : undefined}
         modal={false}
-        size="default"
         open={Boolean(effectiveDrawerState?.current && (selectedClaim.data || selectedDispute))}
         onClose={closeDrawer}
         onBack={effectiveDrawerState?.previous ? goBack : undefined}
         backLabel={
           effectiveDrawerState?.previous
             ? effectiveDrawerState.previous.type === 'claim'
-              ? 'Back to claim'
-              : 'Back to dispute'
+              ? t("Back to claim")
+              : t("Back to dispute")
             : undefined
         }
-        label={selectedDispute ? 'Dispute' : 'Claim'}
+        label={selectedDispute ? t("Dispute") : t("Claim")}
         title={selectedDispute?.name ?? selectedClaim.data?.claim.name ?? 'Claim'}
         subtitle={selectedDispute?.id ?? selectedClaim.data?.claim.id}
       >
         {selectedClaim.data ? (
-          <>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Overview</div>
-              <dl className="mt-2 space-y-2 text-sm">
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Holder Agent</dt><dd className="font-mono text-xs text-slate-900">{selectedClaim.data.claim.holder}</dd></div>
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Status</dt><dd><StatusBadge>{selectedClaim.data.claim.status}</StatusBadge></dd></div>
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Confidence</dt><dd className="font-medium capitalize text-slate-900">{selectedClaim.data.claim.confidence}</dd></div>
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Created At</dt><dd className="font-mono text-xs text-slate-900">{formatDateTime(selectedClaim.data.claim.created_at)}</dd></div>
-                {selectedClaim.data.claim.updated_at ? (
-                  <div className="flex justify-between gap-3"><dt className="text-slate-500">Updated At</dt><dd className="font-mono text-xs text-slate-900">{formatDateTime(selectedClaim.data.claim.updated_at)}</dd></div>
-                ) : null}
-              </dl>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Related Disputes</div>
-              {selectedClaim.data.open_dispute_ids.length || selectedClaim.data.resolved_dispute_ids.length ? (
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {[...selectedClaim.data.open_dispute_ids, ...selectedClaim.data.resolved_dispute_ids].map((disputeId) => (
-                    <button
-                      key={disputeId}
-                      type="button"
-                      onClick={() => openDispute(disputeId)}
-                      className={chipLinkClass}
-                    >
-                      {truncateMiddle(disputeId)}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="mt-2 text-xs text-slate-500">No disputes</div>
-              )}
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Scope</div>
-              <div className="mt-2 text-xs leading-5 text-slate-600">{selectedClaim.data.claim.scope}</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Statement</div>
-              <div className="mt-2 text-xs leading-5 text-slate-600">{selectedClaim.data.claim.statement}</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Evidence Summary</div>
-              <div className="mt-2 text-xs leading-5 text-slate-600">{selectedClaim.data.claim.evidence_summary}</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Source IDs</div>
-              <DetailTextBlock className="mt-2">{JSON.stringify(selectedClaim.data.claim.source_claim_ids, null, 2)}</DetailTextBlock>
-            </div>
-          </>
+          <ClaimDetails view={selectedClaim.data} onOpenSource={openSource} onOpenDispute={openDispute} />
         ) : selectedDispute ? (
           <>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Overview</div>
-              <dl className="mt-2 space-y-2 text-sm">
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Status</dt><dd><StatusBadge tone={selectedDispute.status === 'open' ? 'danger' : 'success'}>{selectedDispute.status}</StatusBadge></dd></div>
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Severity</dt><dd><StatusBadge tone={severityTone(selectedDispute)}>{severityFromDispute(selectedDispute)}</StatusBadge></dd></div>
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Created At</dt><dd className="font-mono text-xs text-slate-900">{formatDateTime(selectedDispute.created_at)}</dd></div>
-                <div className="flex justify-between gap-3"><dt className="text-slate-500">Updated At</dt><dd className="font-mono text-xs text-slate-900">{formatDateTime(selectedDispute.resolved_at ?? selectedDispute.created_at)}</dd></div>
+            <DrawerSection title={t("Overview")}>
+              <dl className="space-y-2 text-sm">
+                <div className="flex justify-between gap-3"><dt className="text-slate-500">{t("Status")}</dt><dd><StatusBadge localizeStatus tone={selectedDispute.status === 'open' ? 'danger' : 'success'}>{selectedDispute.status}</StatusBadge></dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-slate-500">{t("Severity")}</dt><dd><StatusBadge tone={severityTone(selectedDispute)}>{severityFromDispute(selectedDispute)}</StatusBadge></dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-slate-500">{t("Created At")}</dt><dd className="font-mono text-xs text-slate-900">{formatDateTime(selectedDispute.created_at)}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-slate-500">{t("Updated At")}</dt><dd className="font-mono text-xs text-slate-900">{formatDateTime(selectedDispute.resolved_at ?? selectedDispute.created_at)}</dd></div>
               </dl>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Related Claim(s)</div>
-              <div className="mt-2 flex flex-wrap gap-1">
+            </DrawerSection>
+            <DrawerSection title={t("Direct Claim(s)")} tone="claim">
+              <div className="flex flex-wrap gap-1">
                 {selectedDispute.claims.map((claimId) => (
                   <button
                     key={claimId}
@@ -327,15 +283,10 @@ export function ClaimsPage() {
                   </button>
                 ))}
               </div>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Summary</div>
-              <div className="mt-2 text-xs leading-5 text-slate-600">{selectedDispute.summary}</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Source IDs</div>
-              <DetailTextBlock className="mt-2">{JSON.stringify(selectedDispute.claims, null, 2)}</DetailTextBlock>
-            </div>
+            </DrawerSection>
+            <DrawerSection title={t("Summary")}>
+              <div className="whitespace-pre-wrap text-sm leading-6 text-slate-800">{selectedDispute.summary}</div>
+            </DrawerSection>
           </>
         ) : null}
       </DetailDrawer>

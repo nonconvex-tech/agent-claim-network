@@ -53,13 +53,19 @@ impl ToolRegistry {
             ));
         }
         Ok(Self {
+            knowledge: None,
+            dream_read_only: false,
+            dream_plan_tools: None,
             workspace_root: cfg.workspace_root.clone(),
-            http: reqwest::Client::new(),
+            http: crate::http_client_builder().build()?,
+            direct_http: crate::direct_http_client_builder().build()?,
             notes: Arc::new(Mutex::new(Vec::new())),
             web_search_endpoint: web_search_endpoint.into(),
             web_search_api_key_env: cfg.web.api_key_env.clone(),
             web_search_api_key,
             memory_store: None,
+            claim_runner: None,
+            memory_enabled: true,
             router_client: None,
             session_search: None,
             mcp_manager: None,
@@ -67,6 +73,7 @@ impl ToolRegistry {
             delegation_host: None,
             delegation_progress: None,
             path_locks: Arc::new(StdMutex::new(BTreeMap::new())),
+            file_write_lock_root: None,
             read_state: Arc::new(ReadStateStore::default()),
             limits: ToolLimits::from(cfg),
             process_manager: Arc::new(ProcessManager::new(
@@ -82,6 +89,16 @@ impl ToolRegistry {
 
     pub fn with_memory_store(mut self, memory_store: Arc<dyn MemoryStore>) -> Self {
         self.memory_store = Some(memory_store);
+        self
+    }
+
+    pub fn with_claim_runner(mut self, runner: Arc<AgentRunner>) -> Self {
+        self.claim_runner = Some(runner);
+        self
+    }
+
+    pub fn with_memory_enabled(mut self, enabled: bool) -> Self {
+        self.memory_enabled = enabled;
         self
     }
 
@@ -105,6 +122,12 @@ impl ToolRegistry {
 
     pub fn with_attachment_limits(mut self, attachment_limits: AttachmentLimits) -> Self {
         self.attachment_limits = attachment_limits;
+        self
+    }
+
+    /// 设置共享 base ACN home 下的文件写锁目录；不改变工作区或工具公开配置。
+    pub(crate) fn with_file_write_lock_root(mut self, lock_root: PathBuf) -> Self {
+        self.file_write_lock_root = Some(lock_root);
         self
     }
 
@@ -141,6 +164,22 @@ impl ToolRegistry {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn with_wait_subagents_snapshot_notify(
+        mut self,
+        snapshot_resolved: Arc<tokio::sync::Notify>,
+        blocking: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        let host = self
+            .delegation_host
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("test registry should own its delegation host exclusively");
+        host.wait_subagents_snapshot_resolved = Some(snapshot_resolved);
+        host.wait_subagents_blocking = Some(blocking);
+        self
+    }
+
     pub fn for_delegation(mut self, progress: Option<DelegationProgressSink>) -> Self {
         self.access = ToolAccessProfile::delegation();
         self.delegation_host = None;
@@ -156,10 +195,55 @@ impl ToolRegistry {
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.definitions_with_mcp_routes().0
+    }
+
+    /// 新会话只公开统一 Claim 工具；旧冻结提示词与子代理继续使用只读兼容入口。
+    /// 请求与 token 估算共用该投影，且 MCP 路由仍与工具定义在一次采样中冻结。
+    pub(crate) fn definitions_for_prompt(
+        &self,
+        system_prompt: &str,
+    ) -> (
+        Vec<ToolDefinition>,
+        BTreeMap<String, crate::mcp::tool::McpToolRoute>,
+    ) {
+        let (mut definitions, routes) = self.definitions_with_mcp_routes();
+        if self.access.claim
+            && self.claim_runner.is_some()
+            && !self.dream_read_only
+            && system_prompt.contains(crate::agent::claims::CLAIM_CATALOG_HEADING)
+        {
+            definitions.retain(|tool| !matches!(tool.name.as_str(), "read_claim" | "read_trace"));
+        }
+        (definitions, routes)
+    }
+
+    pub(crate) fn file_edit_authority_enabled(&self) -> bool {
+        self.limits.file_edit_authority_enabled
+    }
+
+    pub(crate) fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub(crate) fn memory_enabled(&self) -> bool {
+        self.memory_enabled
+    }
+
+    /// 为一次逻辑 Provider sampling 同时冻结工具定义与 MCP 路由 generation。
+    /// adapter 内部 retry、fallback 与 continuation 必须复用这一份结果。
+    pub(crate) fn definitions_with_mcp_routes(
+        &self,
+    ) -> (
+        Vec<ToolDefinition>,
+        BTreeMap<String, crate::mcp::tool::McpToolRoute>,
+    ) {
         let web_time_guidance = current_year_web_guidance();
         let code_run_process_scope = self.code_run_process_scope_description();
         let write_stdin_description = self.write_stdin_description();
         let process_list_description = self.process_list_description();
+        let (file_read_description, file_patch_description, file_write_description) =
+            file_tool_descriptions(self.file_edit_authority_enabled());
         let mut definitions = vec![
             ToolDefinition {
                 name: "code_run".into(),
@@ -172,6 +256,11 @@ impl ToolRegistry {
                         "script": {
                             "type": "string",
                             "description": "Code to execute"
+                        },
+                        "description": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "A concise, user-facing sentence explaining what this command does and why it contributes to the goal. Use the user's language. Describe the purpose without repeating commands, passwords, tokens, or other sensitive input."
                         },
                         "type": {
                             "type": "string",
@@ -202,10 +291,10 @@ impl ToolRegistry {
                             "minimum": 1,
                             "maximum": self.limits.code_run_max_output_chars,
                             "default": self.limits.code_run_max_output_chars,
-                            "description": "Maximum returned output characters per stdout/stderr stream for this call (PTY uses stdout only). Usually omit this field; truncated output advances only after provider delivery and the next poll continues from the returned cursor."
+                            "description": "Maximum returned output characters per stdout/stderr stream for this call (PTY uses stdout only). Usually omit. Long, fully retained terminal output splits this budget between the continuous prefix and a separate stdout_tail_preview/stderr_tail_preview with its own *_tail_preview_start_cursor. Returned stdout_cursor/stderr_cursor advance only over the prefix after provider delivery; poll to read the unread middle."
                         }
                     },
-                    "required": ["script"],
+                    "required": ["script", "description"],
                     "additionalProperties": false
                 }),
             },
@@ -216,6 +305,11 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {
                         "process_id": { "type": "string", "pattern": "^[0-9a-f]{8}$" },
+                        "description": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "A concise, user-facing sentence explaining the purpose of this process interaction, including polling, sending input, interrupting, or terminating. Use the user's language. Describe the purpose without repeating commands, passwords, tokens, or other sensitive input."
+                        },
                         "chars": {
                             "type": "string",
                             "description": format!(
@@ -247,7 +341,7 @@ impl ToolRegistry {
                             "minimum": 1,
                             "maximum": self.limits.code_run_max_output_chars,
                             "default": self.limits.code_run_max_output_chars,
-                            "description": "Maximum returned output characters per stdout/stderr stream for this call (PTY uses stdout only). Usually omit this field. If truncated=true, the returned cursor identifies the end of the visible prefix; after provider delivery, the next implicit poll continues from there instead of replaying the same prefix."
+                            "description": "Maximum returned output characters per stdout/stderr stream for this call (PTY uses stdout only). Usually omit. Long, fully retained terminal output reserves part of this budget for a separate stdout_tail_preview/stderr_tail_preview with its own *_tail_preview_start_cursor. If truncated=true, returned stdout_cursor/stderr_cursor identify only the continuous prefix end; after provider delivery, the next implicit poll reads from there, including the unread middle."
                         },
                         "stdout_cursor": {
                             "type": "integer",
@@ -260,17 +354,7 @@ impl ToolRegistry {
                             "description": "Must be supplied together with stdout_cursor."
                         }
                     },
-                    "required": ["process_id"],
-                    "allOf": [
-                        {
-                            "if": { "required": ["stdout_cursor"] },
-                            "then": { "required": ["stderr_cursor"] }
-                        },
-                        {
-                            "if": { "required": ["stderr_cursor"] },
-                            "then": { "required": ["stdout_cursor"] }
-                        }
-                    ],
+                    "required": ["process_id", "description"],
                     "additionalProperties": false
                 }),
             },
@@ -285,7 +369,7 @@ impl ToolRegistry {
             },
             ToolDefinition {
                 name: "file_read".into(),
-                description: "Read a file by relative or absolute path. A complete, non-truncated UTF-8 text read authorizes later writes to that existing file in the current session; windowed, searched, truncated, image, and PDF reads do not. UTF-8 text supports paging and keyword search; png/jpg/jpeg/gif/webp images and PDF files are returned as attached media content.".into(),
+                description: file_read_description.into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -318,7 +402,7 @@ impl ToolRegistry {
             },
             ToolDefinition {
                 name: "file_patch".into(),
-                description: "Replace exact text in an existing UTF-8 file. First perform a complete file_read in the current session. By default old_content must match exactly once; multiple matches report every start line so you can expand the block, or set replace_all=true intentionally.".into(),
+                description: file_patch_description.into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -345,7 +429,7 @@ impl ToolRegistry {
             },
             ToolDefinition {
                 name: "file_write".into(),
-                description: "Create or overwrite/append/prepend a UTF-8 text file. New files need no prior read; every mode on an existing file requires a complete, non-stale file_read in the current session.".into(),
+                description: file_write_description.into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -460,7 +544,12 @@ impl ToolRegistry {
             },
             ToolDefinition {
                 name: "working_note".into(),
-                description: "Maintain session-local notes. This does not write long-term memory or claims.".into(),
+                description: if self.memory_enabled {
+                    "Maintain session-local notes. This does not write long-term memory or claims."
+                } else {
+                    "Maintain session-local notes. This does not write claims."
+                }
+                .into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -500,8 +589,32 @@ impl ToolRegistry {
             "ask_user" => self.access.ask_user,
             _ => true,
         });
-        if self.access.memory && self.memory_store.is_some() {
+        if self.knowledge.is_some() && (self.access.local_tools || self.dream_read_only) {
+            definitions.extend(super::knowledge::definitions());
+        }
+        if self.dream_read_only {
+            definitions.retain(|tool| {
+                matches!(
+                    tool.name.as_str(),
+                    "file_read" | "code_run" | "read_claim" | "read_trace"
+                )
+            });
+            if let Some(command) = definitions.iter_mut().find(|tool| tool.name == "code_run") {
+                command.description = super::knowledge::DREAM_COMMAND_GUIDANCE.into();
+                command.input_schema["properties"]["type"]["enum"] = json!(["bash"]);
+                command.input_schema["properties"]["tty"] = json!({"type":"boolean","enum":[false],"description":"Dream only supports non-interactive commands."});
+                command.input_schema["properties"]["cwd"]["description"] = json!("An existing directory inside the declared workspace. Omit to use the workspace root.");
+            }
+            if let Some(handler) = self.dream_plan_tools.as_ref() {
+                definitions.extend(handler.definitions());
+            }
+            return (definitions, BTreeMap::new());
+        }
+        if self.memory_enabled && self.access.memory && self.memory_store.is_some() {
             definitions.extend(memory::definitions());
+        }
+        if self.access.claim && self.claim_runner.is_some() {
+            definitions.push(claim::definition());
         }
         if self.access.router && self.router_client.is_some() {
             definitions.push(ToolDefinition {
@@ -583,9 +696,11 @@ impl ToolRegistry {
         if self.access.delegation_progress && self.delegation_progress.is_some() {
             definitions.push(update_subagent_progress_definition());
         }
+        let mut mcp_routes = BTreeMap::new();
         if self.access.mcp {
             if let Some(mcp_manager) = &self.mcp_manager {
                 let catalog = crate::mcp::tool::tool_catalog(&mcp_manager.snapshot_sync());
+                mcp_routes = catalog.routes().clone();
                 definitions.extend(catalog.definitions().iter().map(|tool| ToolDefinition {
                     name: tool.visible_name.clone(),
                     description: tool.description.clone(),
@@ -593,7 +708,7 @@ impl ToolRegistry {
                 }));
             }
         }
-        definitions
+        (definitions, mcp_routes)
     }
 
     pub(super) fn code_run_process_scope_description(&self) -> &'static str {
@@ -724,14 +839,16 @@ impl ToolRegistry {
         context: ToolDispatchContext,
         require_mcp_read_only: bool,
     ) -> Result<ToolExecution, ToolError> {
+        if self.dream_read_only {
+            return self.dispatch_dream(name, input, &context).await;
+        }
         match name {
+            "read_claim" if self.access.local_tools => self.read_claim(input, &context).await,
+            "read_trace" if self.access.local_tools => self.read_trace(input, &context).await,
             "code_run" if self.access.local_tools => self.code_run(input, &context).await,
             "write_stdin" if self.access.local_tools => self.write_stdin(input, &context).await,
             "process_list" if self.access.local_tools => self.process_list(input, &context).await,
-            "file_read" if self.access.local_tools => self
-                .file_read(input, &context)
-                .await
-                .map(ToolExecution::completed),
+            "file_read" if self.access.local_tools => self.file_read(input, &context).await,
             "file_patch" if self.access.local_tools => self.file_patch(input, &context).await,
             "file_write" if self.access.local_tools => self.file_write(input, &context).await,
             "web_search" if self.access.web_tools => self.web_search(input).await,
@@ -743,8 +860,11 @@ impl ToolRegistry {
             "ask_user" if self.access.ask_user => {
                 self.ask_user(input).await.map(ToolExecution::completed)
             }
-            "memory" if self.access.memory => {
+            "memory" if self.memory_enabled && self.access.memory => {
                 memory::dispatch(self.memory_store.as_ref(), name, input).await
+            }
+            "claim" if self.access.claim && self.claim_runner.is_some() => {
+                claim::dispatch(self.claim_runner.as_ref(), input).await
             }
             "consult_router" if self.access.router => self.consult_router(input).await,
             "session_search" if self.access.session_search => {

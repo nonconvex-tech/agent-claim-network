@@ -329,18 +329,18 @@ pub enum DelegationEventKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DelegationReadMode {
+    #[default]
     Summary,
     Result,
-    EventsTail { limit: usize },
-    TranscriptTail { limit: usize, max_chars: usize },
-}
-
-impl Default for DelegationReadMode {
-    fn default() -> Self {
-        Self::Summary
-    }
+    EventsTail {
+        limit: usize,
+    },
+    TranscriptTail {
+        limit: usize,
+        max_chars: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +413,7 @@ pub enum DelegationTranscriptKind {
 pub enum DelegationTranscriptMessageSource {
     Objective,
     Steering,
+    ModelContext,
     Assistant,
     ToolResult,
     CompactionSummary,

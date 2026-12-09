@@ -17,6 +17,7 @@ use super::attachment::{read_clipboard_image_blocking, resolve_at_paths};
 use super::bottom_pane::{
     classify_input, input_accepts_text, is_shift_enter_newline, InputAction, PreviewHit,
 };
+use super::claim_panel::ClaimPanelAction;
 use super::input_queue::QueuedInput;
 use super::mcp_panel::McpPanelKeyAction;
 use super::process_panel::ProcessPanelKeyAction;
@@ -50,6 +51,7 @@ pub(super) struct ChatWidget {
     state: SessionTuiState,
     app_event_tx: AppEventSender,
     live_response_preview_max_lines: usize,
+    startup_scrollback_visible: bool,
 }
 
 impl ChatWidget {
@@ -60,6 +62,7 @@ impl ChatWidget {
             live_response_preview_max_lines: resolve_live_response_preview_max_lines(
                 DEFAULT_LIVE_RESPONSE_PREVIEW_MAX_LINES,
             ),
+            startup_scrollback_visible: true,
         }
     }
 
@@ -80,6 +83,10 @@ impl ChatWidget {
             resolve_live_response_preview_max_lines(config.live_response_preview_max_lines);
     }
 
+    pub(super) fn set_startup_scrollback_visible(&mut self, visible: bool) {
+        self.startup_scrollback_visible = visible;
+    }
+
     pub(super) fn refresh_at_path_completion(&mut self) {
         let Some((generation, directory, max_entries)) = self.state.begin_at_path_scan() else {
             return;
@@ -94,6 +101,11 @@ impl ChatWidget {
     }
 
     pub(super) fn handle_paste(&mut self, pasted: String) {
+        if self.state.claim_panel_visible() {
+            self.state.paste_claim_panel(&pasted);
+            self.app_event_tx.request_render();
+            return;
+        }
         if self.state.mcp_panel_visible() || self.state.process_panel_visible() {
             self.app_event_tx.request_render();
             return;
@@ -117,6 +129,19 @@ impl ChatWidget {
 
     pub(super) fn handle_key_event_for_width(&mut self, key: KeyEvent, width: u16) {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return;
+        }
+
+        if self.state.claim_panel_visible() {
+            let action = self.state.handle_claim_panel_key(key, width);
+            if !matches!(action, ClaimPanelAction::None) {
+                self.app_event_tx.claim_panel_action(action);
+            }
+            if self.state.claim_panel_visible() {
+                self.app_event_tx.request_render();
+            } else {
+                self.app_event_tx.request_resize_render();
+            }
             return;
         }
 
@@ -201,6 +226,7 @@ impl ChatWidget {
             match self.state.begin_clipboard_image_read() {
                 Ok(Some((limits, input_revision))) => {
                     self.state.mark_clipboard_image_read_started();
+                    let interaction_generation = self.state.interaction_generation();
                     let tx = self.app_event_tx.clone();
                     tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || {
@@ -208,7 +234,7 @@ impl ChatWidget {
                         })
                         .await
                         .unwrap_or_else(|e| Err(format!("剪贴板读取任务失败: {e}")));
-                        tx.clipboard_image_read(input_revision, result);
+                        tx.clipboard_image_read(interaction_generation, input_revision, result);
                     });
                 }
                 Ok(None) => {
@@ -233,7 +259,9 @@ impl ChatWidget {
             // Ctrl+O：预览附件（光标命中的一个，否则全部）。
             // 临时落盘与 `open` 拉起由 App 层处理。
             match self.state.preview_target_at_cursor() {
-                PreviewHit::Targets(targets) => self.app_event_tx.preview_attachment(targets),
+                PreviewHit::Targets(targets) => self
+                    .app_event_tx
+                    .preview_attachment(self.state.interaction_generation(), targets),
                 PreviewHit::NoAttachments => {
                     self.state
                         .push_system("输入框里没有可预览的附件（@path 或 [Image #N]）");
@@ -379,8 +407,11 @@ impl ChatWidget {
             }
             KeyCode::Esc => {
                 // queued input 的取回优先于当前 session task 的中断能力。compact、inbox
-                // 等非 turn task 同样允许排队输入，不能因为它们不可中断就跳过取回。
-                if self.state.restore_latest_queued_input_to_composer() {
+                // 等非 turn task 同样允许排队输入；Finalizing/Closed 的输入锁则必须连
+                // Esc 取回一起禁用，避免把目标 session 队列移回旧页面甚至覆盖丢失。
+                if self.state.input_accepts_text()
+                    && self.state.restore_latest_queued_input_to_composer()
+                {
                     self.app_event_tx.request_render();
                 } else {
                     self.app_event_tx.interrupt();
@@ -428,7 +459,7 @@ impl ChatWidget {
             && input_action_is_slash_command(&input_action)
             && !matches!(
                 input_action,
-                InputAction::Mcp | InputAction::Ps | InputAction::Subagents
+                InputAction::Claim | InputAction::Mcp | InputAction::Ps | InputAction::Subagents
             );
         if force_queue_for_attachments {
             self.state.set_status_notice(ATTACHMENT_STEER_QUEUE_NOTICE);
@@ -441,14 +472,21 @@ impl ChatWidget {
             self.app_event_tx.request_render();
         }
         let sequence = self.state.next_input_submission_sequence();
+        let submitted_during_startup_recovery = self.state.status == SessionRuntimeStatus::Error
+            && self.state.session_id.is_none()
+            && !self.state.finalize_failed();
         if !wants_at_paths {
-            let input = QueuedInput::new(expanded_input, draft);
+            let input = QueuedInput::new(expanded_input, draft)
+                .submitted_during_startup_recovery(submitted_during_startup_recovery);
             if steer_running_turn
                 && !force_queue_for_attachments
                 && !force_queue_for_slash_command
                 && !matches!(
                     input_action,
-                    InputAction::Mcp | InputAction::Ps | InputAction::Subagents
+                    InputAction::Claim
+                        | InputAction::Mcp
+                        | InputAction::Ps
+                        | InputAction::Subagents
                 )
             {
                 self.app_event_tx.steer_input(sequence, input);
@@ -476,7 +514,13 @@ impl ChatWidget {
             })
             .await
             .unwrap_or_else(|e| Err(format!("附件解析任务失败: {e}")));
-            tx.at_path_resolved(sequence, expanded_input, draft, result);
+            tx.at_path_resolved(
+                sequence,
+                submitted_during_startup_recovery,
+                expanded_input,
+                draft,
+                result,
+            );
         });
     }
 
@@ -496,7 +540,8 @@ impl ChatWidget {
     pub(super) fn render_inline(&self, width: u16, height: u16) -> InlineRender {
         let render_width = terminal_render_width(width);
         let scrollback = self.state.scrollback_lines(render_width);
-        let flush_start_separator = self.state.start_separator_pending();
+        let flush_start_separator =
+            self.startup_scrollback_visible && self.state.start_separator_pending();
         let live = self.live_lines(render_width, height, width);
         let mut scrollback_lines: Vec<Line<'static>> = Vec::new();
         if flush_start_separator {
@@ -506,10 +551,12 @@ impl ChatWidget {
                     .map(apply_surface_style),
             );
         }
-        if scrollback.starts_at_history_beginning && !scrollback.lines.is_empty() {
-            scrollback_lines.push(apply_surface_style(Line::default()));
+        if self.startup_scrollback_visible {
+            if scrollback.starts_at_history_beginning && !scrollback.lines.is_empty() {
+                scrollback_lines.push(apply_surface_style(Line::default()));
+            }
+            scrollback_lines.extend(scrollback.lines.into_iter().map(apply_surface_style));
         }
-        scrollback_lines.extend(scrollback.lines.into_iter().map(apply_surface_style));
         let live_lines: Vec<_> = live.lines.into_iter().map(apply_surface_style).collect();
         let cursor =
             (self.state.input_accepts_text() && live.cursor_base_row.is_some()).then(|| {
@@ -555,6 +602,16 @@ impl ChatWidget {
     }
 
     fn live_lines(&self, width: u16, height: u16, terminal_width: u16) -> LiveRender {
+        if let Some(mut panel_lines) = self
+            .state
+            .claim_panel_lines(width, height.saturating_sub(1).max(1))
+        {
+            panel_lines.push(status_line(&self.state, width));
+            return LiveRender {
+                lines: hard_wrap_styled_lines(panel_lines, usize::from(width.max(1))),
+                cursor_base_row: None,
+            };
+        }
         if let Some(mut panel_lines) = self
             .state
             .process_panel_lines(width, height.saturating_sub(1).max(1))
@@ -632,13 +689,22 @@ impl ChatWidget {
             0
         };
         let mut activity_lines = self.state.active_timeline_lines(box_content_width);
+        if self.state.status == SessionRuntimeStatus::SyncingInbox
+            && activity_lines
+                .first()
+                .is_some_and(|line| line.to_string().trim().is_empty())
+        {
+            // `Inbox started` 已经留在 scrollback；它与 activity 之间的历史间隔
+            // 不能落进 live box，框内第一行应直接显示当前同步活动。
+            activity_lines.remove(0);
+        }
         activity_lines.extend(network_status_lines);
         let show_live_box = has_animation_sidecar
             || !activity_lines.is_empty()
             || self.state.status == SessionRuntimeStatus::Compacting;
         if show_live_box {
             lines.extend(live_box_lines(
-                live_box_title(&self.state),
+                &live_box_title(&self.state),
                 &activity_lines,
                 width,
                 &animation_lines,
@@ -768,6 +834,7 @@ fn input_action_is_slash_command(action: &InputAction) -> bool {
     matches!(
         action,
         InputAction::Compact
+            | InputAction::Claim
             | InputAction::Copy
             | InputAction::Exit
             | InputAction::Help
@@ -829,6 +896,7 @@ fn ctrl_c_requests_exit(status: SessionRuntimeStatus) -> bool {
             | SessionRuntimeStatus::Running
             | SessionRuntimeStatus::SyncingInbox
             | SessionRuntimeStatus::Compacting
+            | SessionRuntimeStatus::Resuming
             | SessionRuntimeStatus::Error
             | SessionRuntimeStatus::Finalizing
     )
@@ -1069,17 +1137,42 @@ pub(super) fn composer_hint(state: &SessionTuiState) -> String {
     )
 }
 
-fn live_box_title(state: &SessionTuiState) -> &'static str {
+fn live_box_title(state: &SessionTuiState) -> String {
     match state.status {
-        SessionRuntimeStatus::Initializing => "Initializing · Syncing inbox",
-        SessionRuntimeStatus::Running if state.shell_in_flight() => "Shell · Running command",
-        SessionRuntimeStatus::Running => "Working · Streaming response",
-        SessionRuntimeStatus::SyncingInbox => "Inbox · Syncing updates",
-        SessionRuntimeStatus::Compacting => "Compacting · Session history",
-        SessionRuntimeStatus::Finalizing => "Finalizing · Committing contribution",
-        SessionRuntimeStatus::Open => "Idle",
-        SessionRuntimeStatus::Error => "Attention · Last turn failed",
-        SessionRuntimeStatus::Closed => "Session closed",
+        SessionRuntimeStatus::Initializing => format!(
+            "Initializing · Syncing inbox · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::Running if state.shell_in_flight() => format!(
+            "Shell · Running command · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::Running => format!(
+            "Working · Streaming response · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::SyncingInbox => format!(
+            "Inbox · Syncing updates · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::Compacting => format!(
+            "Compacting · Session history · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::Resuming => format!(
+            "Resuming · Waiting for target finalization · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::Finalizing => format!(
+            "Finalizing · Committing contribution · {}s",
+            state.foreground_task_elapsed_secs()
+        ),
+        SessionRuntimeStatus::Open => "Idle".into(),
+        SessionRuntimeStatus::Error if state.session_id.is_none() && !state.finalize_failed() => {
+            "Attention · Session startup failed".into()
+        }
+        SessionRuntimeStatus::Error => "Attention · Last turn failed".into(),
+        SessionRuntimeStatus::Closed => "Session closed".into(),
     }
 }
 
@@ -1105,17 +1198,24 @@ fn idle_box_content(state: &SessionTuiState) -> Option<IdleBoxContent> {
                 lines
             },
         }),
+        SessionRuntimeStatus::Error if state.session_id.is_none() && !state.finalize_failed() => {
+            Some(IdleBoxContent {
+                title: "Attention · Session startup failed",
+                lines: vec![Line::styled(
+                    "No active session · /new · /resume · /help · /exit",
+                    Style::default().fg(Color::DarkGray),
+                )],
+            })
+        }
         SessionRuntimeStatus::Error => Some(IdleBoxContent {
             title: "Attention · Last turn failed",
-            lines: vec![Line::styled(
-                "Edit the prompt, retry, or /exit to finalize",
-                Style::default().fg(Color::DarkGray),
-            )],
+            lines: vec![],
         }),
         SessionRuntimeStatus::Initializing
         | SessionRuntimeStatus::Running
         | SessionRuntimeStatus::SyncingInbox
         | SessionRuntimeStatus::Compacting
+        | SessionRuntimeStatus::Resuming
         | SessionRuntimeStatus::Finalizing
         | SessionRuntimeStatus::Closed => None,
     }
@@ -1180,12 +1280,8 @@ fn network_status_lines(state: &SessionTuiState, width: u16) -> Vec<Line<'static
                     Span::raw(contribution.new_disputes.to_string()),
                 ])
             }
-            ContributionKind::Compact | ContributionKind::Finalize => {
-                let label = match contribution.kind {
-                    ContributionKind::Compact => "compact",
-                    ContributionKind::Finalize => "finalize",
-                    ContributionKind::Inbox => unreachable!("Inbox contribution handled above"),
-                };
+            ContributionKind::Finalize => {
+                let label = "finalize";
                 Line::from(vec![
                     Span::styled(
                         format!("{label} · claims +"),
@@ -1363,6 +1459,7 @@ fn status_style(status: SessionRuntimeStatus) -> Style {
         SessionRuntimeStatus::Running => Style::default().fg(Color::Yellow),
         SessionRuntimeStatus::SyncingInbox => Style::default().fg(Color::Cyan),
         SessionRuntimeStatus::Compacting => Style::default().fg(Color::Yellow),
+        SessionRuntimeStatus::Resuming => Style::default().fg(Color::Cyan),
         SessionRuntimeStatus::Finalizing => Style::default().fg(Color::Magenta),
         SessionRuntimeStatus::Error => Style::default().fg(Color::Red),
         SessionRuntimeStatus::Closed => Style::default().fg(Color::DarkGray),
@@ -1377,6 +1474,7 @@ pub(super) fn inline_cursor_for_width(state: &SessionTuiState, width: u16) -> Op
         live_response_preview_max_lines: resolve_live_response_preview_max_lines(
             DEFAULT_LIVE_RESPONSE_PREVIEW_MAX_LINES,
         ),
+        startup_scrollback_visible: true,
     }
     .render_inline(width, u16::MAX)
     .cursor
@@ -1406,6 +1504,7 @@ pub(super) fn inline_live_lines_with_width(
         live_response_preview_max_lines: resolve_live_response_preview_max_lines(
             DEFAULT_LIVE_RESPONSE_PREVIEW_MAX_LINES,
         ),
+        startup_scrollback_visible: true,
     }
     .render_inline(width, u16::MAX)
     .live_lines
@@ -1422,6 +1521,7 @@ pub(super) fn inline_scrollback_lines_with_width(
         live_response_preview_max_lines: resolve_live_response_preview_max_lines(
             DEFAULT_LIVE_RESPONSE_PREVIEW_MAX_LINES,
         ),
+        startup_scrollback_visible: true,
     }
     .render_inline(width, u16::MAX)
     .scrollback_lines
@@ -1454,6 +1554,7 @@ pub(super) fn inline_live_lines_with_size_and_preview_max(
         live_response_preview_max_lines: resolve_live_response_preview_max_lines(
             live_response_preview_max_lines,
         ),
+        startup_scrollback_visible: true,
     }
     .render_inline(width, height)
     .live_lines
@@ -1630,6 +1731,87 @@ mod tests {
     }
 
     #[test]
+    fn resuming_wait_shows_fixed_title_and_queued_input_hint() {
+        let (sender, _rx) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut()
+            .begin_target_resume_wait("session_d0121648");
+
+        assert!(live_box_title(chat.state())
+            .starts_with("Resuming · Waiting for target finalization · "));
+        let live = chat
+            .render_inline(120, 36)
+            .live_lines
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(live.contains("Target resume session_d0121648 finalizing..."));
+        assert_eq!(
+            composer_hint(chat.state()),
+            "waiting for target finalization... inputs will be queued"
+        );
+        chat.state_mut().queue_pending_turn("queued for target");
+        assert_eq!(
+            composer_hint(chat.state()),
+            "waiting for target finalization... inputs queued=1"
+        );
+    }
+
+    #[test]
+    fn failed_idle_box_keeps_title_without_prompt_edit_advice() {
+        let (sender, _rx) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut().status = SessionRuntimeStatus::Error;
+        let startup = idle_box_content(chat.state()).unwrap();
+        assert_eq!(startup.title, "Attention · Session startup failed");
+        chat.state_mut().session_id = Some("session_test".into());
+        let failed = idle_box_content(chat.state()).unwrap();
+        assert_eq!(failed.title, "Attention · Last turn failed");
+        assert!(failed.lines.is_empty());
+        let rendered = chat
+            .render_inline(100, 30)
+            .live_lines
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Attention · Last turn failed"));
+        assert!(!rendered.contains("Edit the prompt"));
+    }
+
+    #[test]
+    fn direct_resume_defers_all_scrollback_until_target_is_available() {
+        let (sender, _rx) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut().push_system("Warning: MCP startup failed");
+        chat.set_startup_scrollback_visible(false);
+
+        let hidden = chat.render_inline(120, 36);
+        assert!(!hidden.start_separator_flushed);
+        assert!(!hidden
+            .scrollback_lines
+            .iter()
+            .any(|line| line.to_string().contains("Agent Claim Network")));
+        assert!(!hidden
+            .scrollback_lines
+            .iter()
+            .any(|line| line.to_string().contains("MCP startup failed")));
+
+        chat.set_startup_scrollback_visible(true);
+        let visible = chat.render_inline(120, 36);
+        assert!(visible.start_separator_flushed);
+        assert!(visible
+            .scrollback_lines
+            .iter()
+            .any(|line| line.to_string().contains("Agent Claim Network")));
+        assert!(visible
+            .scrollback_lines
+            .iter()
+            .any(|line| line.to_string().contains("MCP startup failed")));
+    }
+
+    #[test]
     fn delegation_panel_blocks_text_and_paste_input() {
         let (sender, mut rx) = AppEventSender::channel();
         let mut chat = ChatWidget::new(sender);
@@ -1687,6 +1869,48 @@ mod tests {
         assert!(!chat.state().mcp_panel_visible());
         assert_eq!(rx.try_recv().unwrap(), AppEvent::ResizeRenderRequested);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn claim_panel_fills_viewport_and_closing_restores_conversation() {
+        let (sender, _) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut().push_help();
+        chat.state_mut().push_input_text("unsent draft");
+        let scrollback = chat.state().scrollback_lines(96);
+        chat.state_mut()
+            .mark_scrollback_flushed(scrollback.entry_count);
+        chat.state_mut().mark_start_separator_flushed();
+        let history = chat.state().history_render_lines_with_width(96);
+        chat.state_mut().open_claim_panel();
+        // 加载态和空列表均需占满显示区域，不能让先前的 /help 露在面板上方。
+        for loaded in [false, true] {
+            if loaded {
+                chat.state_mut()
+                    .set_claim_panel_claim_page(crate::agent::claims::ClaimListPage {
+                        items: Vec::new(),
+                        offset: 0,
+                        limit: 20,
+                        omitted: 0,
+                        next_offset: None,
+                    });
+            }
+            for (width, height) in [(96, 40), (80, 24), (48, 12)] {
+                let render = chat.render_inline(width, height);
+                assert!(render.scrollback_lines.is_empty());
+                assert_eq!(render.live_lines.len(), usize::from(height));
+                assert!(render.live_lines[0].to_string().contains("Claims"));
+                assert!(!render
+                    .live_lines
+                    .iter()
+                    .any(|line| line.to_string().contains("ACN commands")));
+            }
+        }
+        chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!chat.state().claim_panel_visible());
+        assert_eq!(chat.state().input(), "unsent draft");
+        assert_eq!(chat.state().history_render_lines_with_width(96), history);
+        assert!(chat.render_inline(96, 40).live_lines.len() < 40);
     }
 
     #[test]
@@ -2069,6 +2293,24 @@ mod tests {
     }
 
     #[test]
+    fn esc_during_finalizing_keeps_target_queue_untouched() {
+        let (sender, mut rx) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut().status = SessionRuntimeStatus::Finalizing;
+        chat.state_mut().queue_pending_turn("first target input");
+        chat.state_mut().queue_pending_turn("second target input");
+
+        chat.handle_key_event(esc());
+        chat.handle_key_event(esc());
+
+        assert_eq!(chat.state().input(), "");
+        assert_eq!(chat.state().queued_count(), 2);
+        assert_eq!(rx.try_recv().unwrap(), AppEvent::InterruptRequested);
+        assert_eq!(rx.try_recv().unwrap(), AppEvent::InterruptRequested);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn ctrl_c_requests_exit_when_idle_and_composer_is_empty() {
         let (sender, mut rx) = AppEventSender::channel();
         let mut chat = ChatWidget::new(sender);
@@ -2337,6 +2579,23 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovery_context_is_attached_when_input_is_submitted() {
+        let (sender, mut rx) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut().apply_event(SessionEvent::StatusChanged {
+            status: SessionRuntimeStatus::Error,
+        });
+        chat.state_mut().push_input_text("!echo must-not-run");
+
+        chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let AppEvent::SubmitInput { input, .. } = rx.try_recv().unwrap() else {
+            panic!("expected submitted input");
+        };
+        assert!(input.was_submitted_during_startup_recovery());
+    }
+
+    #[test]
     fn mcp_slash_command_enter_while_running_is_submitted_as_immediate_panel_action() {
         let (sender, mut rx) = AppEventSender::channel();
         let mut chat = ChatWidget::new(sender);
@@ -2404,7 +2663,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), AppEvent::RenderRequested);
         chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
 
-        assert_eq!(chat.state().input(), "/copy");
+        assert_eq!(chat.state().input(), "/compact");
         assert_eq!(rx.try_recv().unwrap(), AppEvent::RenderRequested);
         assert!(rx.try_recv().is_err());
     }
@@ -2565,6 +2824,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_recovery_context_survives_at_path_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "must not be submitted after recovery").unwrap();
+        let (sender, mut rx) = AppEventSender::channel();
+        let mut chat = ChatWidget::new(sender);
+        chat.state_mut().apply_event(SessionEvent::StatusChanged {
+            status: SessionRuntimeStatus::Error,
+        });
+        chat.state_mut()
+            .push_input_text(&format!("总结一下 @{}", path.display()));
+
+        chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let AppEvent::AtPathResolved {
+            submitted_during_startup_recovery,
+            ..
+        } = rx.recv().await.unwrap()
+        else {
+            panic!("expected async at-path resolution");
+        };
+        assert!(submitted_during_startup_recovery);
+    }
+
+    #[tokio::test]
     async fn disabled_attachments_send_at_path_as_plain_text_without_resolving() {
         let (sender, mut rx) = AppEventSender::channel();
         let mut chat = ChatWidget::new(sender);
@@ -2666,15 +2950,19 @@ mod tests {
     fn ctrl_o_requests_preview_for_at_path_under_cursor() {
         let (sender, mut rx) = AppEventSender::channel();
         let mut chat = ChatWidget::new(sender);
+        chat.state_mut().bump_interaction_generation();
         chat.state_mut().push_input_text("看下 @docs/a.md");
 
         chat.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
 
         assert_eq!(
             rx.try_recv().unwrap(),
-            AppEvent::PreviewAttachment(vec![super::super::attachment::PreviewTarget::AtPath {
-                raw_path: "docs/a.md".into()
-            }])
+            AppEvent::PreviewAttachment {
+                interaction_generation: 1,
+                targets: vec![super::super::attachment::PreviewTarget::AtPath {
+                    raw_path: "docs/a.md".into()
+                }]
+            }
         );
     }
 

@@ -62,6 +62,7 @@ fn default_service_name() -> String {
 
 pub const DEFAULT_FILE_READ_MAX_CHARS: usize = 100_000;
 pub const DEFAULT_FILE_DIFF_MAX_CHANGED_LINES: usize = 20;
+pub const DEFAULT_FILE_EDIT_AUTHORITY_ENABLED: bool = true;
 pub const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 5;
 pub const DEFAULT_CODE_RUN_INITIAL_YIELD_MS: u64 = 10_000;
 pub const DEFAULT_CODE_RUN_MIN_YIELD_MS: u64 = 250;
@@ -119,6 +120,9 @@ const RESERVED_UPSTREAM_NAMES_RAW: &str = include_str!("../resources/upstream_re
 pub const DEFAULT_MAINTAINER_SWEEP_TICK_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_MAINTAINER_STALE_AFTER_DAYS: u32 = 30;
 pub const DEFAULT_MAINTAINER_DEPRECATED_AFTER_DAYS: u32 = 90;
+pub const DEFAULT_MAINTAINER_ARBITRATION_CONFIDENCE_THRESHOLD: f64 = 0.90;
+pub const DEFAULT_MAINTAINER_ARBITRATION_MAX_SOURCE_CLAIMS: usize = 20;
+pub const DEFAULT_MAINTAINER_LLM_RETRY_COUNT: u32 = 2;
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_HTTP_RETRY_COUNT: u32 = 1;
@@ -133,6 +137,7 @@ pub const MCP_RECONNECT_RETRY_MAX_DELAY_MS: u64 = 2_000;
 /// MCP 生命周期切换时等待底层 transport/child 收束的上限；不暴露到 TOML。
 pub const MCP_CONNECTION_SHUTDOWN_TIMEOUT_SECS: u64 = 3;
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 65_536;
+pub const DEFAULT_MEMORY_ENABLED: bool = true;
 pub const DEFAULT_MEMORY_CHAR_LIMIT: usize = 1600;
 pub const DEFAULT_USER_CHAR_LIMIT: usize = 1000;
 pub const DEFAULT_MEMORY_SAFETY_SCAN: bool = true;
@@ -160,6 +165,7 @@ pub const DEFAULT_SESSION_DELEGATION_WAIT_DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_SESSION_DELEGATION_WAIT_MIN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_SESSION_DELEGATION_WAIT_MAX_TIMEOUT_SECS: u64 = 60 * 60;
 pub const DEFAULT_FORK_MEMORY_REVIEW_INTERVAL_TURNS: usize = 10;
+pub const DEFAULT_MEMORY_REVIEW_ENABLED: bool = true;
 pub const DEFAULT_SESSION_NOTIFY_ON_FINALIZE_COMPLETION: bool = true;
 pub const DEFAULT_TURN_JOURNAL_DELTA_SNAPSHOT_INTERVAL_MS: u64 = 500;
 pub const DEFAULT_TURN_JOURNAL_DELTA_SNAPSHOT_CHARS: usize = 1024;
@@ -201,6 +207,10 @@ fn default_workspace_root() -> PathBuf {
 
 fn default_fork_memory_review_interval_turns() -> usize {
     DEFAULT_FORK_MEMORY_REVIEW_INTERVAL_TURNS
+}
+
+fn default_memory_review_enabled() -> bool {
+    DEFAULT_MEMORY_REVIEW_ENABLED
 }
 
 fn default_session_notify_on_finalize_completion() -> bool {
@@ -375,6 +385,10 @@ fn default_memory_char_limit() -> usize {
     DEFAULT_MEMORY_CHAR_LIMIT
 }
 
+fn default_memory_enabled() -> bool {
+    DEFAULT_MEMORY_ENABLED
+}
+
 fn default_user_char_limit() -> usize {
     DEFAULT_USER_CHAR_LIMIT
 }
@@ -389,6 +403,10 @@ fn default_file_read_max_chars() -> usize {
 
 fn default_file_diff_max_changed_lines() -> usize {
     DEFAULT_FILE_DIFF_MAX_CHANGED_LINES
+}
+
+fn default_file_edit_authority_enabled() -> bool {
+    DEFAULT_FILE_EDIT_AUTHORITY_ENABLED
 }
 
 fn default_max_parallel_tool_calls() -> usize {
@@ -509,6 +527,14 @@ fn default_maintainer_stale_after_days() -> u32 {
 
 fn default_maintainer_deprecated_after_days() -> u32 {
     DEFAULT_MAINTAINER_DEPRECATED_AFTER_DAYS
+}
+
+fn default_maintainer_arbitration_confidence_threshold() -> f64 {
+    DEFAULT_MAINTAINER_ARBITRATION_CONFIDENCE_THRESHOLD
+}
+
+fn default_maintainer_arbitration_max_source_claims() -> usize {
+    DEFAULT_MAINTAINER_ARBITRATION_MAX_SOURCE_CLAIMS
 }
 
 fn default_http_timeout_secs() -> u64 {
@@ -635,16 +661,20 @@ impl Default for EmbeddingConfig {
 pub enum RerankProvider {
     #[serde(rename = "heuristic")]
     Heuristic,
-    #[serde(rename = "openai_compatible_chat")]
-    OpenAiCompatibleChat,
+    #[serde(rename = "openai_chat", alias = "openai_compatible_chat")]
+    OpenAiChat,
+    #[serde(rename = "openai_responses", alias = "openai_compatible_responses")]
+    OpenAiResponses,
+    #[serde(rename = "anthropic")]
+    Anthropic,
 }
 
 fn default_rerank_provider() -> RerankProvider {
-    RerankProvider::OpenAiCompatibleChat
+    RerankProvider::OpenAiResponses
 }
 
 fn default_rerank_endpoint() -> String {
-    "https://api.openai.com/v1/chat/completions".to_string()
+    "https://api.openai.com/v1".to_string()
 }
 
 fn default_rerank_model() -> String {
@@ -667,7 +697,7 @@ fn default_llm_api_key_env() -> String {
     String::new()
 }
 
-/// router top-K rerank 配置。
+/// Router 重排独立配置，复用通用模型的推理参数类型。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouterRerankConfig {
@@ -677,6 +707,13 @@ pub struct RouterRerankConfig {
     pub endpoint: String,
     #[serde(default = "default_rerank_model")]
     pub model: String,
+    /// 未配置时省略；显式 none 请求关闭推理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub anthropic_thinking: AnthropicThinking,
+    #[serde(default)]
+    pub anthropic_thinking_budget_tokens: Option<u32>,
     #[serde(default = "default_rerank_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_rerank_max_tokens")]
@@ -697,6 +734,9 @@ impl Default for RouterRerankConfig {
             provider: default_rerank_provider(),
             endpoint: default_rerank_endpoint(),
             model: default_rerank_model(),
+            reasoning_effort: None,
+            anthropic_thinking: AnthropicThinking::Auto,
+            anthropic_thinking_budget_tokens: None,
             timeout_secs: default_rerank_timeout_secs(),
             max_tokens: default_rerank_max_tokens(),
             api_key_env: default_rerank_api_key_env(),
@@ -753,8 +793,24 @@ pub struct LlmChatConfig {
     pub provider: LlmProvider,
     pub endpoint: String,
     pub model: String,
+    /// 仅 `openai_responses` 可用；显式声明 endpoint 支持 Responses WebSocket transport。
     #[serde(default)]
-    pub reasoning_effort: ReasoningEffort,
+    pub supports_websockets: bool,
+    /// 未配置时省略；显式 none 请求关闭推理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// 可选采样温度；未配置时沿用上游默认值。
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// 可选 nucleus sampling 参数；未配置时沿用上游默认值。
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    /// Anthropic Messages 的显式 thinking 模式；其他 provider 忽略。
+    #[serde(default)]
+    pub anthropic_thinking: AnthropicThinking,
+    /// `anthropic_thinking = "enabled"` 时可选的 token budget。
+    #[serde(default)]
+    pub anthropic_thinking_budget_tokens: Option<u32>,
     #[serde(default = "default_llm_api_key_env")]
     pub api_key_env: String,
     #[serde(default = "default_llm_max_tokens")]
@@ -784,7 +840,12 @@ impl Default for LlmChatConfig {
             provider: LlmProvider::Anthropic,
             endpoint: "https://api.anthropic.com".to_string(),
             model: "claude-sonnet-4-20250514".to_string(),
-            reasoning_effort: ReasoningEffort::None,
+            supports_websockets: false,
+            reasoning_effort: None,
+            temperature: None,
+            top_p: None,
+            anthropic_thinking: AnthropicThinking::Auto,
+            anthropic_thinking_budget_tokens: None,
             api_key_env: "ANTHROPIC_API_KEY".to_string(),
             max_tokens: default_llm_max_tokens(),
             context_window: default_llm_context_window(),
@@ -797,7 +858,19 @@ impl Default for LlmChatConfig {
     }
 }
 
-/// Agent 主 LLM 请求的推理强度。
+/// Anthropic Messages `thinking` 请求配置。
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicThinking {
+    /// 不发送 `thinking`，由上游/模型默认行为决定。
+    #[default]
+    Auto,
+    Enabled,
+    Adaptive,
+    Disabled,
+}
+
+/// 通用模型请求的显式推理强度；None 表示关闭，未配置由 Option 表达。
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
@@ -814,8 +887,10 @@ pub enum ReasoningEffort {
 pub enum LlmProvider {
     #[serde(rename = "anthropic")]
     Anthropic,
-    #[serde(rename = "openai_compatible_chat")]
-    OpenAiCompatibleChat,
+    #[serde(rename = "openai_chat", alias = "openai_compatible_chat")]
+    OpenAiChat,
+    #[serde(rename = "openai_responses", alias = "openai_compatible_responses")]
+    OpenAiResponses,
 }
 
 /// router retrieval 的开关与 top-N 参数。
@@ -926,6 +1001,8 @@ pub struct ToolConfig {
     pub file_read_max_chars: usize,
     #[serde(default = "default_file_diff_max_changed_lines")]
     pub file_diff_max_changed_lines: usize,
+    #[serde(default = "default_file_edit_authority_enabled")]
+    pub file_edit_authority_enabled: bool,
     #[serde(default = "default_max_parallel_tool_calls")]
     pub max_parallel_tool_calls: usize,
     /// background-shell 的固定初始观察窗口；不开放 TOML 覆盖。
@@ -1013,6 +1090,8 @@ struct ToolConfigFile {
     file_read_max_chars: usize,
     #[serde(default = "default_file_diff_max_changed_lines")]
     file_diff_max_changed_lines: usize,
+    #[serde(default = "default_file_edit_authority_enabled")]
+    file_edit_authority_enabled: bool,
     #[serde(default = "default_max_parallel_tool_calls")]
     max_parallel_tool_calls: usize,
     #[serde(default = "default_code_run_max_output_chars")]
@@ -1034,6 +1113,7 @@ impl Default for ToolConfigFile {
         Self {
             file_read_max_chars: default_file_read_max_chars(),
             file_diff_max_changed_lines: default_file_diff_max_changed_lines(),
+            file_edit_authority_enabled: default_file_edit_authority_enabled(),
             max_parallel_tool_calls: default_max_parallel_tool_calls(),
             code_run_max_output_chars: default_code_run_max_output_chars(),
             write_stdin_max_poll_timeout_ms: default_write_stdin_max_poll_timeout_ms(),
@@ -1051,6 +1131,7 @@ impl From<ToolConfigFile> for ToolConfig {
             workspace_root: default_workspace_root(),
             file_read_max_chars: value.file_read_max_chars,
             file_diff_max_changed_lines: value.file_diff_max_changed_lines,
+            file_edit_authority_enabled: value.file_edit_authority_enabled,
             max_parallel_tool_calls: value.max_parallel_tool_calls,
             code_run_initial_yield_ms: default_code_run_initial_yield_ms(),
             code_run_min_yield_ms: default_code_run_min_yield_ms(),
@@ -1183,6 +1264,8 @@ impl Default for RouterClientConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryConfig {
+    #[serde(default = "default_memory_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_memory_char_limit")]
     pub memory_char_limit: usize,
     #[serde(default = "default_user_char_limit")]
@@ -1194,6 +1277,7 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
+            enabled: default_memory_enabled(),
             memory_char_limit: default_memory_char_limit(),
             user_char_limit: default_user_char_limit(),
             memory_safety_scan: default_memory_safety_scan(),
@@ -1234,6 +1318,8 @@ impl Default for SessionCompactionConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMemoryReviewConfig {
+    #[serde(default = "default_memory_review_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_fork_memory_review_interval_turns")]
     pub interval_turns: usize,
 }
@@ -1241,6 +1327,7 @@ pub struct AgentMemoryReviewConfig {
 impl Default for AgentMemoryReviewConfig {
     fn default() -> Self {
         Self {
+            enabled: default_memory_review_enabled(),
             interval_turns: default_fork_memory_review_interval_turns(),
         }
     }
@@ -1483,6 +1570,8 @@ impl Default for AgentInboxConfig {
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     #[serde(default)]
+    pub dream: AgentDreamConfig,
+    #[serde(default)]
     pub llm: LlmChatConfig,
     #[serde(default)]
     pub inbox: AgentInboxConfig,
@@ -1494,6 +1583,23 @@ pub struct AgentConfig {
     pub tool: ToolConfig,
     #[serde(default)]
     pub attachment: AttachmentConfig,
+}
+
+/// 后台 Claim 整理的用户配置；扫描频率和执行预算由运行时统一管理。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentDreamConfig {
+    pub enable: bool,
+    pub min_interval_hours: u64,
+}
+
+impl Default for AgentDreamConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            min_interval_hours: 24,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1581,6 +1687,11 @@ pub struct MaintainerAdminAuthConfig {
     /// 仅由环境变量注入，配置文件不持久化。
     #[serde(skip)]
     pub password: Option<String>,
+    /// 管理台 Cookie 的绝对有效期，不随请求续期。
+    #[serde(default = "default_admin_session_ttl_secs")]
+    pub session_ttl_secs: u64,
+    #[serde(default = "default_admin_cookie_secure")]
+    pub cookie_secure: bool,
 }
 
 impl std::fmt::Debug for MaintainerAdminAuthConfig {
@@ -1589,9 +1700,18 @@ impl std::fmt::Debug for MaintainerAdminAuthConfig {
             .field("enabled", &self.enabled)
             .field("username", &self.username)
             .field("password_env", &self.password_env)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("cookie_secure", &self.cookie_secure)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .finish()
     }
+}
+
+fn default_admin_session_ttl_secs() -> u64 {
+    7 * 24 * 60 * 60
+}
+fn default_admin_cookie_secure() -> bool {
+    false
 }
 
 impl Default for MaintainerAdminAuthConfig {
@@ -1601,6 +1721,8 @@ impl Default for MaintainerAdminAuthConfig {
             username: default_maintainer_admin_auth_username(),
             password_env: default_maintainer_admin_auth_password_env(),
             password: None,
+            session_ttl_secs: default_admin_session_ttl_secs(),
+            cookie_secure: default_admin_cookie_secure(),
         }
     }
 }
@@ -1634,6 +1756,43 @@ pub struct MaintainerIdConfig {
     pub mint_max_retries: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArbitrationMode {
+    #[default]
+    Shadow,
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintainerArbitrationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: ArbitrationMode,
+    // 旧配置曾公开该字段；事件驱动调度不再使用它，但反序列化时仍接受，避免升级即启动失败。
+    #[serde(default, rename = "poll_interval_secs", skip_serializing)]
+    pub(crate) _legacy_poll_interval_secs: Option<u64>,
+    #[serde(default = "default_maintainer_arbitration_confidence_threshold")]
+    pub confidence_threshold: f64,
+    #[serde(default = "default_maintainer_arbitration_max_source_claims")]
+    pub max_source_claims: usize,
+}
+
+impl Default for MaintainerArbitrationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: ArbitrationMode::Shadow,
+            _legacy_poll_interval_secs: None,
+            confidence_threshold: default_maintainer_arbitration_confidence_threshold(),
+            max_source_claims: default_maintainer_arbitration_max_source_claims(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintainerConfig {
@@ -1649,6 +1808,30 @@ pub struct MaintainerConfig {
     pub id: MaintainerIdConfig,
     #[serde(default)]
     pub auth: MaintainerAuthConfig,
+    #[serde(default)]
+    pub arbitration: MaintainerArbitrationConfig,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_maintainer_llm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub llm: Option<LlmChatConfig>,
+}
+
+fn deserialize_maintainer_llm<'de, D>(deserializer: D) -> Result<Option<LlmChatConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(mut value) = Option::<toml::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let table = value
+        .as_table_mut()
+        .ok_or_else(|| serde::de::Error::custom("[maintainer.llm] 必须是 TOML table"))?;
+    table
+        .entry("retry_count")
+        .or_insert_with(|| toml::Value::Integer(i64::from(DEFAULT_MAINTAINER_LLM_RETRY_COUNT)));
+    value.try_into().map(Some).map_err(serde::de::Error::custom)
 }
 
 impl Default for MaintainerSweepConfig {
@@ -1670,6 +1853,8 @@ impl Default for MaintainerConfig {
             ui: MaintainerUiConfig::default(),
             id: MaintainerIdConfig::default(),
             auth: MaintainerAuthConfig::default(),
+            arbitration: MaintainerArbitrationConfig::default(),
+            llm: None,
         }
     }
 }
@@ -1748,6 +1933,7 @@ impl Config {
             explicit_path,
             ConfigLoadOptions {
                 require_agent_llm_api_key: true,
+                require_maintainer_llm_api_key: false,
                 require_maintainer_admin_auth_password: true,
                 validate_upstreams: true,
                 ensure_storage_dirs: true,
@@ -1763,6 +1949,7 @@ impl Config {
             explicit_path,
             ConfigLoadOptions {
                 require_agent_llm_api_key: true,
+                require_maintainer_llm_api_key: false,
                 require_maintainer_admin_auth_password: false,
                 validate_upstreams: true,
                 ensure_storage_dirs: false,
@@ -1776,6 +1963,7 @@ impl Config {
     ) -> Result<(Self, PathBuf), ConfigError> {
         let options = ConfigLoadOptions {
             require_agent_llm_api_key: false,
+            require_maintainer_llm_api_key: false,
             require_maintainer_admin_auth_password: false,
             validate_upstreams: true,
             ensure_storage_dirs: false,
@@ -1807,6 +1995,7 @@ impl Config {
     ) -> Result<(Self, PathBuf), ConfigError> {
         let options = ConfigLoadOptions {
             require_agent_llm_api_key: false,
+            require_maintainer_llm_api_key: false,
             require_maintainer_admin_auth_password: false,
             validate_upstreams: false,
             ensure_storage_dirs: false,
@@ -1840,6 +2029,7 @@ impl Config {
             explicit_path,
             ConfigLoadOptions {
                 require_agent_llm_api_key: false,
+                require_maintainer_llm_api_key: false,
                 require_maintainer_admin_auth_password: false,
                 validate_upstreams: false,
                 ensure_storage_dirs: true,
@@ -1855,6 +2045,7 @@ impl Config {
             explicit_path,
             ConfigLoadOptions {
                 require_agent_llm_api_key: false,
+                require_maintainer_llm_api_key: true,
                 require_maintainer_admin_auth_password: true,
                 validate_upstreams: false,
                 ensure_storage_dirs: true,
@@ -1879,6 +2070,7 @@ impl Config {
                     &path,
                     ConfigLoadOptions {
                         require_agent_llm_api_key: false,
+                        require_maintainer_llm_api_key: false,
                         ensure_storage_dirs: options.ensure_storage_dirs,
                         ..options
                     },
@@ -1897,6 +2089,7 @@ impl Config {
             path,
             ConfigLoadOptions {
                 require_agent_llm_api_key: true,
+                require_maintainer_llm_api_key: false,
                 require_maintainer_admin_auth_password: true,
                 validate_upstreams: true,
                 ensure_storage_dirs: true,
@@ -1910,6 +2103,7 @@ impl Config {
             path,
             ConfigLoadOptions {
                 require_agent_llm_api_key: false,
+                require_maintainer_llm_api_key: false,
                 require_maintainer_admin_auth_password: false,
                 validate_upstreams: false,
                 ensure_storage_dirs: true,
@@ -2059,6 +2253,13 @@ impl Config {
         if !self.agent.llm.api_key_env.trim().is_empty() {
             if let Ok(v) = std::env::var(&self.agent.llm.api_key_env) {
                 self.agent.llm.api_key = Some(v);
+            }
+        }
+        if let Some(llm) = self.maintainer.llm.as_mut() {
+            if !llm.api_key_env.trim().is_empty() {
+                if let Ok(value) = std::env::var(&llm.api_key_env) {
+                    llm.api_key = Some(value);
+                }
             }
         }
         if let Ok(v) = std::env::var("LANGFUSE_PUBLIC_KEY") {
@@ -2252,6 +2453,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 #[derive(Clone, Copy)]
 struct ConfigLoadOptions {
     require_agent_llm_api_key: bool,
+    require_maintainer_llm_api_key: bool,
     require_maintainer_admin_auth_password: bool,
     validate_upstreams: bool,
     ensure_storage_dirs: bool,
@@ -2262,6 +2464,13 @@ fn validate_config(
     config_path: Option<&Path>,
     options: ConfigLoadOptions,
 ) -> Result<(), ConfigError> {
+    if cfg.agent.dream.min_interval_hours == 0
+        || cfg.agent.dream.min_interval_hours > u64::MAX / 3600
+    {
+        return Err(ConfigError::Validation(
+            "agent.dream.min_interval_hours must be positive and fit seconds".into(),
+        ));
+    }
     if options.validate_upstreams {
         if cfg.upstreams.is_empty() {
             return Err(ConfigError::Validation(
@@ -2312,10 +2521,25 @@ fn validate_config(
             "agent.llm.max_tokens must be > 0".into(),
         ));
     }
+    if cfg.agent.llm.supports_websockets && cfg.agent.llm.provider != LlmProvider::OpenAiResponses {
+        return Err(ConfigError::Validation(
+            "agent.llm.supports_websockets 只能用于 provider = \"openai_responses\"".into(),
+        ));
+    }
     if cfg.agent.llm.context_window == 0 {
         return Err(ConfigError::Validation(
             "agent.llm.context_window must be > 0".into(),
         ));
+    }
+    for (name, value) in [
+        ("agent.llm.temperature", cfg.agent.llm.temperature),
+        ("agent.llm.top_p", cfg.agent.llm.top_p),
+    ] {
+        if value.is_some_and(|value| !value.is_finite()) {
+            return Err(ConfigError::Validation(format!(
+                "{name} must be a finite number"
+            )));
+        }
     }
     if cfg.agent.llm.timeout_secs == 0 {
         return Err(ConfigError::Validation(
@@ -2331,6 +2555,94 @@ fn validate_config(
         return Err(ConfigError::Validation(
             "agent.llm.retry_max_delay_ms must be > 0".into(),
         ));
+    }
+    let arbitration = &cfg.maintainer.arbitration;
+    if !arbitration.confidence_threshold.is_finite()
+        || !(0.0..=1.0).contains(&arbitration.confidence_threshold)
+    {
+        return Err(ConfigError::Validation(
+            "maintainer.arbitration.confidence_threshold must be finite and within [0, 1]".into(),
+        ));
+    }
+    if arbitration.max_source_claims == 0 {
+        return Err(ConfigError::Validation(
+            "maintainer.arbitration.max_source_claims must be > 0".into(),
+        ));
+    }
+    let enabled_maintainer_llm = if arbitration.enabled {
+        let llm = cfg.maintainer.llm.as_ref().ok_or_else(|| {
+            ConfigError::Validation(
+                "maintainer.arbitration.enabled=true requires [maintainer.llm]".into(),
+            )
+        })?;
+        if llm.max_tokens == 0 {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.max_tokens must be > 0".into(),
+            ));
+        }
+        if llm.supports_websockets && llm.provider != LlmProvider::OpenAiResponses {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.supports_websockets 只能用于 provider = \"openai_responses\""
+                    .into(),
+            ));
+        }
+        if llm.context_window == 0 {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.context_window must be > 0".into(),
+            ));
+        }
+        for (name, value) in [
+            ("maintainer.llm.temperature", llm.temperature),
+            ("maintainer.llm.top_p", llm.top_p),
+        ] {
+            if value.is_some_and(|value| !value.is_finite()) {
+                return Err(ConfigError::Validation(format!(
+                    "{name} must be a finite number"
+                )));
+            }
+        }
+        if llm.timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.timeout_secs must be > 0".into(),
+            ));
+        }
+        if llm.retry_count > 0 && llm.retry_base_delay_ms == 0 {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.retry_base_delay_ms must be > 0 when retry_count > 0".into(),
+            ));
+        }
+        if llm.retry_max_delay_ms == 0 {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.retry_max_delay_ms must be > 0".into(),
+            ));
+        }
+        if llm.endpoint.trim().is_empty() || llm.model.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "[maintainer.llm].endpoint and model must not be empty when arbitration is enabled"
+                    .into(),
+            ));
+        }
+        if usize::try_from(llm.max_tokens).unwrap_or(usize::MAX) > llm.context_window {
+            return Err(ConfigError::Validation(
+                "maintainer.llm.max_tokens must not exceed context_window".into(),
+            ));
+        }
+        Some(llm)
+    } else {
+        None
+    };
+    if let Some(llm) = enabled_maintainer_llm.filter(|_| options.require_maintainer_llm_api_key) {
+        if llm.api_key_env.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "[maintainer.llm].api_key_env must not be empty when arbitration is enabled".into(),
+            ));
+        }
+        if llm.api_key.as_deref().is_none_or(str::is_empty) {
+            return Err(ConfigError::Validation(format!(
+                "[maintainer.llm].api_key_env 指定的环境变量 '{}' 未设置或为空",
+                llm.api_key_env
+            )));
+        }
     }
     if cfg.clients.http.timeout_secs == 0 {
         return Err(ConfigError::Validation(
@@ -2378,7 +2690,15 @@ fn validate_config(
             )));
         }
     }
-    if cfg.agent.session.memory_review.interval_turns == 0 {
+    if !cfg.agent.memory.enabled && cfg.agent.session.memory_review.enabled {
+        return Err(ConfigError::Validation(
+            "agent.session.memory_review.enabled must be false when agent.memory.enabled is false"
+                .into(),
+        ));
+    }
+    if cfg.agent.session.memory_review.enabled
+        && cfg.agent.session.memory_review.interval_turns == 0
+    {
         return Err(ConfigError::Validation(
             "agent.session.memory_review.interval_turns must be > 0".into(),
         ));
@@ -2785,12 +3105,12 @@ fn validate_config(
             "agent.tool.session_search_sqlite_busy_timeout_ms must be > 0".into(),
         ));
     }
-    if cfg.agent.memory.memory_char_limit == 0 {
+    if cfg.agent.memory.enabled && cfg.agent.memory.memory_char_limit == 0 {
         return Err(ConfigError::Validation(
             "agent.memory.memory_char_limit must be > 0".into(),
         ));
     }
-    if cfg.agent.memory.user_char_limit == 0 {
+    if cfg.agent.memory.enabled && cfg.agent.memory.user_char_limit == 0 {
         return Err(ConfigError::Validation(
             "agent.memory.user_char_limit must be > 0".into(),
         ));
@@ -2996,6 +3316,7 @@ mod tests {
             None,
             ConfigLoadOptions {
                 require_agent_llm_api_key: true,
+                require_maintainer_llm_api_key: false,
                 require_maintainer_admin_auth_password: true,
                 validate_upstreams: true,
                 ensure_storage_dirs: true,
@@ -3071,10 +3392,257 @@ router_endpoint = "http://127.0.0.1:8061"
     }
 
     #[test]
-    fn reasoning_effort_defaults_to_none_when_omitted() {
+    fn reasoning_effort_is_unset_when_omitted() {
         let cfg = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
 
-        assert_eq!(cfg.agent.llm.reasoning_effort, ReasoningEffort::None);
+        assert_eq!(cfg.agent.llm.reasoning_effort, None);
+    }
+
+    #[test]
+    fn reasoning_effort_preserves_unset_and_explicit_values_for_all_roles() {
+        for (setting, expected) in [
+            ("", None),
+            ("reasoning_effort = \"none\"", Some(ReasoningEffort::None)),
+            ("reasoning_effort = \"high\"", Some(ReasoningEffort::High)),
+        ] {
+            let config = minimal_config_without_optional_defaults().replace(
+                "model = \"example-anthropic-model\"",
+                &format!("model = \"example-anthropic-model\"\n{setting}"),
+            );
+            let config = format!(
+                "{config}\n[router.rerank]\n{setting}\n[maintainer.llm]\nprovider = \"openai_responses\"\nendpoint = \"https://llm.example.com/v1\"\nmodel = \"test-model\"\napi_key_env = \"EXAMPLE_API_KEY\"\n{setting}\n"
+            );
+            let cfg = parse_and_validate(&config).unwrap();
+            for llm in [&cfg.agent.llm, cfg.maintainer.llm.as_ref().unwrap()] {
+                assert_eq!(llm.reasoning_effort, expected);
+                let serialized = toml::to_string(llm).unwrap();
+                assert_eq!(serialized.contains("reasoning_effort"), expected.is_some());
+                let restored: LlmChatConfig = toml::from_str(&serialized).unwrap();
+                assert_eq!(restored.reasoning_effort, expected);
+            }
+            assert_eq!(cfg.router.rerank.reasoning_effort, expected);
+            let serialized = toml::to_string(&cfg.router.rerank).unwrap();
+            assert_eq!(serialized.contains("reasoning_effort"), expected.is_some());
+            let restored: RouterRerankConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(restored.reasoning_effort, expected);
+        }
+    }
+
+    #[test]
+    fn sampling_parameters_are_optional_and_accept_any_finite_values() {
+        let defaults = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
+        assert_eq!(defaults.agent.llm.temperature, None);
+        assert_eq!(defaults.agent.llm.top_p, None);
+
+        let configured = minimal_config_without_optional_defaults().replace(
+            r#"model = "example-anthropic-model""#,
+            "model = \"example-anthropic-model\"\ntemperature = -1.25\ntop_p = 5.5",
+        );
+        let configured = parse_and_validate(&configured).unwrap();
+        assert_eq!(configured.agent.llm.temperature, Some(-1.25));
+        assert_eq!(configured.agent.llm.top_p, Some(5.5));
+    }
+
+    #[test]
+    fn sampling_parameters_reject_non_finite_values() {
+        for (field, raw) in [
+            ("temperature", "nan"),
+            ("temperature", "inf"),
+            ("top_p", "-inf"),
+        ] {
+            let config = minimal_config_without_optional_defaults().replace(
+                r#"model = "example-anthropic-model""#,
+                &format!("model = \"example-anthropic-model\"\n{field} = {raw}"),
+            );
+            expect_parse_err_contains(
+                config,
+                &format!("agent.llm.{field} must be a finite number"),
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_support_defaults_off_and_is_limited_to_responses() {
+        let base = minimal_config_without_optional_defaults();
+        let cfg = parse_and_validate(base).unwrap();
+        assert!(!cfg.agent.llm.supports_websockets);
+
+        let responses = base
+            .replace(
+                r#"provider = "anthropic""#,
+                r#"provider = "openai_responses""#,
+            )
+            .replace(
+                r#"model = "example-anthropic-model""#,
+                "model = \"example-model\"\nsupports_websockets = true",
+            );
+        let cfg = parse_and_validate(&responses).unwrap();
+        assert!(cfg.agent.llm.supports_websockets);
+
+        for provider in ["anthropic", "openai_chat"] {
+            let raw = base
+                .replace(
+                    r#"provider = "anthropic""#,
+                    &format!(r#"provider = "{provider}""#),
+                )
+                .replace(
+                    r#"model = "example-anthropic-model""#,
+                    "model = \"example-model\"\nsupports_websockets = true",
+                );
+            expect_parse_err_contains(
+                raw,
+                "agent.llm.supports_websockets 只能用于 provider = \"openai_responses\"",
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_thinking_defaults_to_auto_without_budget() {
+        let cfg = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
+
+        assert_eq!(cfg.agent.llm.anthropic_thinking, AnthropicThinking::Auto);
+        assert_eq!(cfg.agent.llm.anthropic_thinking_budget_tokens, None);
+    }
+
+    #[test]
+    fn anthropic_thinking_accepts_modes_and_optional_budget() {
+        for (raw, expected) in [
+            ("auto", AnthropicThinking::Auto),
+            ("enabled", AnthropicThinking::Enabled),
+            ("adaptive", AnthropicThinking::Adaptive),
+            ("disabled", AnthropicThinking::Disabled),
+        ] {
+            let replacement = format!(
+                "model = \"example-anthropic-model\"\nanthropic_thinking = \"{raw}\"\nanthropic_thinking_budget_tokens = 4096"
+            );
+            let config = minimal_config_without_optional_defaults()
+                .replace(r#"model = "example-anthropic-model""#, &replacement);
+            let cfg = parse_and_validate(&config).unwrap();
+            assert_eq!(cfg.agent.llm.anthropic_thinking, expected);
+            assert_eq!(cfg.agent.llm.anthropic_thinking_budget_tokens, Some(4096));
+        }
+
+        expect_parse_err_contains(
+            minimal_config_without_optional_defaults().replace(
+                r#"model = "example-anthropic-model""#,
+                "model = \"example-anthropic-model\"\nanthropic_thinking = \"dynamic\"",
+            ),
+            "unknown variant `dynamic`",
+        );
+    }
+
+    #[test]
+    fn openai_responses_provider_is_accepted() {
+        let raw = minimal_config_without_optional_defaults().replace(
+            r#"provider = "anthropic""#,
+            r#"provider = "openai_responses""#,
+        );
+
+        let cfg = parse_and_validate(&raw).unwrap();
+
+        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiResponses);
+    }
+
+    #[test]
+    fn legacy_agent_provider_names_are_accepted_as_hidden_aliases() {
+        for (legacy, expected) in [
+            ("openai_compatible_chat", LlmProvider::OpenAiChat),
+            ("openai_compatible_responses", LlmProvider::OpenAiResponses),
+        ] {
+            let raw = minimal_config_without_optional_defaults().replace(
+                r#"provider = "anthropic""#,
+                &format!(r#"provider = "{legacy}""#),
+            );
+
+            let cfg = parse_and_validate(&raw).unwrap();
+
+            assert_eq!(cfg.agent.llm.provider, expected);
+        }
+    }
+
+    #[test]
+    fn agent_provider_names_serialize_canonically() {
+        #[derive(Serialize)]
+        struct ProviderConfig {
+            provider: LlmProvider,
+        }
+
+        for (provider, canonical) in [
+            (LlmProvider::Anthropic, "anthropic"),
+            (LlmProvider::OpenAiChat, "openai_chat"),
+            (LlmProvider::OpenAiResponses, "openai_responses"),
+        ] {
+            let serialized = toml::to_string(&ProviderConfig { provider }).unwrap();
+            assert!(serialized.contains(&format!(r#"provider = "{canonical}""#)));
+        }
+    }
+
+    #[test]
+    fn router_rerank_provider_names_and_hidden_aliases_are_accepted() {
+        #[derive(Deserialize, Serialize)]
+        struct ProviderConfig {
+            provider: RerankProvider,
+        }
+
+        for (raw, expected, canonical) in [
+            ("heuristic", RerankProvider::Heuristic, "heuristic"),
+            ("openai_chat", RerankProvider::OpenAiChat, "openai_chat"),
+            ("anthropic", RerankProvider::Anthropic, "anthropic"),
+            (
+                "openai_responses",
+                RerankProvider::OpenAiResponses,
+                "openai_responses",
+            ),
+            (
+                "openai_compatible_chat",
+                RerankProvider::OpenAiChat,
+                "openai_chat",
+            ),
+            (
+                "openai_compatible_responses",
+                RerankProvider::OpenAiResponses,
+                "openai_responses",
+            ),
+        ] {
+            let parsed: ProviderConfig = toml::from_str(&format!(r#"provider = "{raw}""#)).unwrap();
+            assert_eq!(parsed.provider, expected);
+            assert!(toml::to_string(&parsed)
+                .unwrap()
+                .contains(&format!(r#"provider = "{canonical}""#)));
+        }
+    }
+
+    #[test]
+    fn router_rerank_accepts_reasoning_and_defaults_to_unset() {
+        let cfg = parse_and_validate(&minimal_config_without_optional_defaults()).unwrap();
+        assert_eq!(cfg.router.rerank.reasoning_effort, None);
+        assert_eq!(
+            cfg.router.rerank.anthropic_thinking,
+            AnthropicThinking::Auto
+        );
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
+            let config = format!(
+                "{}\n[router.rerank]\nreasoning_effort = \"{effort}\"\nanthropic_thinking = \"adaptive\"\n",
+                minimal_config_without_optional_defaults()
+            );
+            let cfg = parse_and_validate(&config).unwrap();
+            assert_eq!(
+                serde_json::to_value(cfg.router.rerank.reasoning_effort).unwrap(),
+                effort
+            );
+            assert_eq!(
+                cfg.router.rerank.anthropic_thinking,
+                AnthropicThinking::Adaptive
+            );
+            assert_eq!(cfg.agent.llm.reasoning_effort, None);
+        }
+        expect_parse_err_contains(
+            format!(
+                "{}\n[router.rerank]\nreasoning_effort = \"extreme\"\n",
+                minimal_config_without_optional_defaults()
+            ),
+            "unknown variant `extreme`",
+        );
     }
 
     #[test]
@@ -3095,7 +3663,7 @@ reasoning_effort = "{raw}""#
                 ),
             );
             let cfg = parse_and_validate(&config).unwrap();
-            assert_eq!(cfg.agent.llm.reasoning_effort, expected);
+            assert_eq!(cfg.agent.llm.reasoning_effort, Some(expected));
         }
 
         expect_parse_err_contains(
@@ -3130,6 +3698,20 @@ reasoning_effort = "extreme""#,
         ))
         .unwrap();
         assert_eq!(configured.agent.tool.max_parallel_tool_calls, 3);
+    }
+
+    #[test]
+    fn file_edit_authority_defaults_enabled_and_accepts_override() {
+        let defaults = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
+        assert!(defaults.agent.tool.file_edit_authority_enabled);
+
+        let configured = parse_and_validate(&format!(
+            "{}\n[agent.tool]\nfile_edit_authority_enabled = false\n",
+            minimal_config_without_optional_defaults()
+        ))
+        .unwrap();
+        assert!(!configured.agent.tool.file_edit_authority_enabled);
+        assert!(!include_str!("../config.template.toml").contains("file_edit_authority_enabled"));
     }
 
     #[test]
@@ -3590,12 +4172,9 @@ acn_key_env = "DEMO_ACN_AUTH_KEY""#,
         );
     }
 
-    fn openai_compatible_chat_config_raw() -> String {
+    fn openai_chat_config_raw() -> String {
         minimal_config_without_optional_defaults()
-            .replace(
-                r#"provider = "anthropic""#,
-                r#"provider = "openai_compatible_chat""#,
-            )
+            .replace(r#"provider = "anthropic""#, r#"provider = "openai_chat""#)
             .replace(
                 r#"model = "example-anthropic-model""#,
                 r#"model = "example-chat-model""#,
@@ -3603,6 +4182,18 @@ acn_key_env = "DEMO_ACN_AUTH_KEY""#,
             .replace(
                 r#"api_key_env = "PATH""#,
                 r#"api_key_env = "EXAMPLE_LLM_API_KEY""#,
+            )
+    }
+
+    fn openai_responses_config_raw() -> String {
+        openai_chat_config_raw()
+            .replace(
+                r#"provider = "openai_chat""#,
+                r#"provider = "openai_responses""#,
+            )
+            .replace(
+                r#"model = "example-chat-model""#,
+                r#"model = "example-responses-model""#,
             )
     }
 
@@ -3893,6 +4484,215 @@ router_endpoint = "http://router.example"
     }
 
     #[test]
+    fn maintainer_arbitration_defaults_disabled_in_shadow_mode() {
+        let cfg = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
+
+        assert!(!cfg.maintainer.arbitration.enabled);
+        assert_eq!(cfg.maintainer.arbitration.mode, ArbitrationMode::Shadow);
+        assert_eq!(cfg.maintainer.arbitration.confidence_threshold, 0.9);
+        assert_eq!(cfg.maintainer.arbitration.max_source_claims, 20);
+        assert!(cfg.maintainer.llm.is_none());
+    }
+
+    #[test]
+    fn maintainer_llm_uses_llm_defaults_and_maintainer_retry_count() {
+        let maintainer_llm = r#"
+[maintainer.llm]
+provider = "anthropic"
+endpoint = "https://example.com"
+model = "example-model"
+"#;
+        let cfg = parse_and_validate(&format!(
+            "{}{}",
+            minimal_config_without_optional_defaults(),
+            maintainer_llm
+        ))
+        .unwrap();
+
+        let llm = cfg.maintainer.llm.as_ref().unwrap();
+        assert_eq!(llm.max_tokens, 65_536);
+        assert_eq!(llm.timeout_secs, 300);
+        assert_eq!(llm.context_window, 200_000);
+        assert_eq!(llm.retry_count, DEFAULT_MAINTAINER_LLM_RETRY_COUNT);
+        assert_eq!(
+            LlmChatConfig::default().retry_count,
+            DEFAULT_HTTP_RETRY_COUNT
+        );
+
+        let explicit = parse_and_validate(&format!(
+            "{}{}retry_count = 0\n",
+            minimal_config_without_optional_defaults(),
+            maintainer_llm
+        ))
+        .unwrap();
+        assert_eq!(explicit.maintainer.llm.as_ref().unwrap().retry_count, 0);
+    }
+
+    #[test]
+    fn maintainer_arbitration_parses_and_serializes_manual_mode() {
+        let raw = format!(
+            "{}\n[maintainer.arbitration]\nmode = \"manual\"\n",
+            minimal_config_without_optional_defaults()
+        );
+        let cfg = parse_and_validate(&raw).unwrap();
+
+        assert_eq!(cfg.maintainer.arbitration.mode, ArbitrationMode::Manual);
+        let encoded = toml::to_string(&cfg.maintainer.arbitration).unwrap();
+        assert!(encoded.contains("mode = \"manual\""));
+    }
+
+    #[test]
+    fn maintainer_arbitration_accepts_but_does_not_serialize_legacy_poll_interval() {
+        let raw = format!(
+            "{}\n[maintainer.arbitration]\npoll_interval_secs = 7\n",
+            minimal_config_without_optional_defaults()
+        );
+        let cfg = parse_and_validate(&raw).unwrap();
+
+        assert_eq!(
+            cfg.maintainer.arbitration._legacy_poll_interval_secs,
+            Some(7)
+        );
+        let encoded = toml::to_string(&cfg.maintainer.arbitration).unwrap();
+        assert!(!encoded.contains("poll_interval_secs"));
+    }
+
+    #[test]
+    fn disabled_maintainer_arbitration_does_not_validate_optional_llm_placeholder() {
+        let raw = format!(
+            r#"{}
+[maintainer.llm]
+provider = "anthropic"
+endpoint = ""
+model = ""
+max_tokens = 0
+context_window = 0
+timeout_secs = 0
+retry_count = 1
+retry_base_delay_ms = 0
+retry_max_delay_ms = 0
+"#,
+            minimal_config_without_optional_defaults()
+        );
+
+        let cfg = parse_and_validate(&raw).unwrap();
+        assert!(!cfg.maintainer.arbitration.enabled);
+        assert!(cfg.maintainer.llm.is_some());
+    }
+
+    #[test]
+    fn maintainer_arbitration_rejects_invalid_numeric_bounds() {
+        for (field, value, expected) in [
+            (
+                "confidence_threshold",
+                "1.1",
+                "confidence_threshold must be finite and within [0, 1]",
+            ),
+            ("max_source_claims", "0", "max_source_claims must be > 0"),
+        ] {
+            expect_parse_err_contains(
+                format!(
+                    "{}\n[maintainer.arbitration]\n{field} = {value}\n",
+                    minimal_config_without_optional_defaults()
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_maintainer_arbitration_modes_require_independent_llm() {
+        for mode in ["shadow", "auto", "manual"] {
+            let raw = format!(
+                "{}\n[maintainer.arbitration]\nenabled = true\nmode = \"{mode}\"\n",
+                minimal_daemon_config_without_upstreams()
+            );
+            let (_dir, path) = write_config(&raw);
+
+            let error = Config::load_or_init_for_maintainer_daemon(Some(&path))
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains("requires [maintainer.llm]"));
+        }
+    }
+
+    #[test]
+    fn maintainer_daemon_reads_only_its_configured_llm_key() {
+        let env = EnvGuard::clean(LLM_ENV_KEYS);
+        env.set("EXAMPLE_LLM_API_KEY", "maintainer-test-key");
+        let raw = format!(
+            r#"{}
+[maintainer.arbitration]
+enabled = true
+mode = "auto"
+
+[maintainer.llm]
+provider = "openai_chat"
+endpoint = "https://example.com/v1"
+model = "example-model"
+api_key_env = "EXAMPLE_LLM_API_KEY"
+max_tokens = 4096
+context_window = 32000
+timeout_secs = 30
+retry_count = 1
+retry_base_delay_ms = 10
+retry_max_delay_ms = 20
+"#,
+            minimal_daemon_config_without_upstreams()
+        );
+        let (_dir, path) = write_config(&raw);
+
+        let (cfg, _) = Config::load_or_init_for_maintainer_daemon(Some(&path)).unwrap();
+
+        assert_eq!(cfg.maintainer.arbitration.mode, ArbitrationMode::Auto);
+        assert_eq!(
+            cfg.maintainer
+                .llm
+                .as_ref()
+                .and_then(|llm| llm.api_key.as_deref()),
+            Some("maintainer-test-key")
+        );
+    }
+
+    #[test]
+    fn enabled_maintainer_llm_accepts_responses_websockets_and_rejects_chat_websockets() {
+        let config = |provider: &str| {
+            format!(
+                r#"{}
+[maintainer.arbitration]
+enabled = true
+mode = "auto"
+
+[maintainer.llm]
+provider = "{provider}"
+endpoint = "https://example.com/v1"
+model = "example-model"
+supports_websockets = true
+max_tokens = 4096
+context_window = 32000
+timeout_secs = 30
+retry_count = 1
+retry_base_delay_ms = 10
+retry_max_delay_ms = 20
+"#,
+                minimal_config_without_optional_defaults()
+            )
+        };
+
+        let responses = parse_and_validate(&config("openai_responses")).unwrap();
+        assert!(responses
+            .maintainer
+            .llm
+            .as_ref()
+            .is_some_and(|llm| llm.supports_websockets));
+        expect_parse_err_contains(
+            config("openai_chat"),
+            "maintainer.llm.supports_websockets 只能用于 provider = \"openai_responses\"",
+        );
+    }
+
+    #[test]
     fn team_auth_toggles_default_false_and_parse_true() {
         let cfg = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
         assert!(!cfg.maintainer.auth.team.enabled);
@@ -4044,6 +4844,9 @@ router_endpoint = "http://router.example"
         std::fs::write(&config_path, raw).unwrap();
         let cfg = Config::load(&config_path).expect("filled default template should load");
         assert_eq!(cfg.upstream, "default");
+        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiResponses);
+        assert_eq!(cfg.router.rerank.provider, RerankProvider::OpenAiResponses);
+        assert_eq!(cfg.router.rerank.endpoint, "https://api.openai.com/v1");
         assert_eq!(cfg.agent.tool.web.max_count, DEFAULT_WEB_SEARCH_MAX_COUNT);
     }
 
@@ -4116,7 +4919,7 @@ router_endpoint = "http://router.example"
     #[test]
     fn supervisor_control_existing_config_does_not_create_storage_dirs() {
         let _env = EnvGuard::clean(LLM_ENV_KEYS);
-        let (dir, path) = write_config(&openai_compatible_chat_config_raw());
+        let (dir, path) = write_config(&openai_chat_config_raw());
         let acn_home = dir.path().join("acn");
 
         let (cfg, used_path) = Config::load_or_init_for_supervisor_control(Some(&path)).unwrap();
@@ -4131,8 +4934,8 @@ router_endpoint = "http://router.example"
     #[test]
     fn update_config_prefers_explicit_path_and_does_not_require_llm_key_or_create_dirs() {
         let env = EnvGuard::clean(CONFIG_BOOTSTRAP_ENV_KEYS);
-        let (_env_dir, env_path) = write_config(&openai_compatible_chat_config_raw());
-        let (explicit_dir, explicit_path) = write_config(&openai_compatible_chat_config_raw());
+        let (_env_dir, env_path) = write_config(&openai_chat_config_raw());
+        let (explicit_dir, explicit_path) = write_config(&openai_chat_config_raw());
         env.set("ACN_CONFIG", env_path.to_str().unwrap());
         let acn_home = explicit_dir.path().join("acn");
 
@@ -4145,14 +4948,27 @@ router_endpoint = "http://router.example"
     }
 
     #[test]
-    fn openai_compatible_chat_provider_reads_configured_api_key_env() {
+    fn openai_chat_provider_reads_configured_api_key_env() {
         let env = EnvGuard::clean(LLM_ENV_KEYS);
         env.set("EXAMPLE_LLM_API_KEY", "example-key");
-        let (_dir, path) = write_config(&openai_compatible_chat_config_raw());
+        let (_dir, path) = write_config(&openai_chat_config_raw());
 
         let cfg = Config::load(&path).unwrap();
 
-        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiCompatibleChat);
+        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiChat);
+        assert_eq!(cfg.agent.llm.api_key_env, "EXAMPLE_LLM_API_KEY");
+        assert_eq!(cfg.agent.llm.api_key.as_deref(), Some("example-key"));
+    }
+
+    #[test]
+    fn openai_responses_provider_reads_configured_api_key_env() {
+        let env = EnvGuard::clean(LLM_ENV_KEYS);
+        env.set("EXAMPLE_LLM_API_KEY", "example-key");
+        let (_dir, path) = write_config(&openai_responses_config_raw());
+
+        let cfg = Config::load(&path).unwrap();
+
+        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiResponses);
         assert_eq!(cfg.agent.llm.api_key_env, "EXAMPLE_LLM_API_KEY");
         assert_eq!(cfg.agent.llm.api_key.as_deref(), Some("example-key"));
     }
@@ -4179,11 +4995,11 @@ router_endpoint = "http://router.example"
     }
 
     #[test]
-    fn openai_compatible_chat_provider_ignores_global_llm_api_key() {
+    fn openai_chat_provider_ignores_global_llm_api_key() {
         let env = EnvGuard::clean(LLM_ENV_KEYS);
         env.set("EXAMPLE_LLM_API_KEY", "example-key");
         env.set("LLM_API_KEY", "llm-key");
-        let (_dir, path) = write_config(&openai_compatible_chat_config_raw());
+        let (_dir, path) = write_config(&openai_chat_config_raw());
 
         let cfg = Config::load(&path).unwrap();
 
@@ -4191,11 +5007,11 @@ router_endpoint = "http://router.example"
     }
 
     #[test]
-    fn openai_compatible_chat_provider_ignores_global_llm_endpoint() {
+    fn openai_chat_provider_ignores_global_llm_endpoint() {
         let env = EnvGuard::clean(LLM_ENV_KEYS);
         env.set("EXAMPLE_LLM_API_KEY", "example-key");
         env.set("LLM_ENDPOINT", "https://llm.example");
-        let raw = openai_compatible_chat_config_raw().replace(
+        let raw = openai_chat_config_raw().replace(
             r#"endpoint = "https://api.anthropic.com""#,
             r#"endpoint = "https://chat.example.com/v1/chat/completions""#,
         );
@@ -4210,10 +5026,10 @@ router_endpoint = "http://router.example"
     }
 
     #[test]
-    fn openai_compatible_chat_provider_keeps_config_endpoint_without_llm_endpoint() {
+    fn openai_chat_provider_keeps_config_endpoint_without_llm_endpoint() {
         let env = EnvGuard::clean(LLM_ENV_KEYS);
         env.set("EXAMPLE_LLM_API_KEY", "example-key");
-        let raw = openai_compatible_chat_config_raw().replace(
+        let raw = openai_chat_config_raw().replace(
             r#"endpoint = "https://api.anthropic.com""#,
             r#"endpoint = "https://chat.example.com/v1/chat/completions""#,
         );
@@ -4333,6 +5149,7 @@ router_endpoint = "http://router.example"
             username: "admin".to_string(),
             password_env: "ACN_MAINTAINER_ADMIN_PASSWORD".to_string(),
             password: Some("secret".to_string()),
+            ..Default::default()
         };
 
         let debug = format!("{cfg:?}");
@@ -4589,11 +5406,11 @@ workspace_root = ".""#,
     }
 
     #[test]
-    fn openai_compatible_chat_provider_ignores_model_name_env() {
+    fn openai_chat_provider_ignores_model_name_env() {
         let env = EnvGuard::clean(LLM_ENV_KEYS);
         env.set("EXAMPLE_LLM_API_KEY", "example-key");
         env.set("MODEL_NAME", "ignored-model");
-        let (_dir, path) = write_config(&openai_compatible_chat_config_raw());
+        let (_dir, path) = write_config(&openai_chat_config_raw());
 
         let cfg = Config::load(&path).unwrap();
 
@@ -4601,9 +5418,9 @@ workspace_root = ".""#,
     }
 
     #[test]
-    fn openai_compatible_chat_provider_without_key_mentions_configured_api_key_env() {
+    fn openai_chat_provider_without_key_mentions_configured_api_key_env() {
         let _env = EnvGuard::clean(LLM_ENV_KEYS);
-        let (_dir, path) = write_config(&openai_compatible_chat_config_raw());
+        let (_dir, path) = write_config(&openai_chat_config_raw());
 
         let err = Config::load(&path).unwrap_err();
         let err = err.to_string();
@@ -4616,12 +5433,12 @@ workspace_root = ".""#,
     #[test]
     fn supervisor_control_load_does_not_require_agent_llm_api_key() {
         let _env = EnvGuard::clean(LLM_ENV_KEYS);
-        let (_dir, path) = write_config(&openai_compatible_chat_config_raw());
+        let (_dir, path) = write_config(&openai_chat_config_raw());
 
         let (cfg, used_path) = Config::load_or_init_for_supervisor_control(Some(&path)).unwrap();
 
         assert_eq!(used_path, path);
-        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiCompatibleChat);
+        assert_eq!(cfg.agent.llm.provider, LlmProvider::OpenAiChat);
         assert_eq!(cfg.agent.llm.api_key_env, "EXAMPLE_LLM_API_KEY");
         assert_eq!(cfg.agent.llm.api_key, None);
         assert_eq!(
@@ -4633,7 +5450,7 @@ workspace_root = ".""#,
     #[test]
     fn real_provider_requires_configured_api_key_env_name() {
         let _env = EnvGuard::clean(LLM_ENV_KEYS);
-        let raw = openai_compatible_chat_config_raw().replace(
+        let raw = openai_chat_config_raw().replace(
             r#"api_key_env = "EXAMPLE_LLM_API_KEY""#,
             r#"api_key_env = """#,
         );
@@ -4648,6 +5465,8 @@ workspace_root = ".""#,
     #[test]
     fn fork_memory_review_interval_defaults_and_validates() {
         let cfg = parse_and_validate(minimal_config_without_optional_defaults()).unwrap();
+        assert!(cfg.agent.memory.enabled);
+        assert!(cfg.agent.session.memory_review.enabled);
         assert_eq!(
             cfg.agent.session.memory_review.interval_turns,
             DEFAULT_FORK_MEMORY_REVIEW_INTERVAL_TURNS
@@ -4717,6 +5536,61 @@ interval_turns = 0
         assert!(err
             .to_string()
             .contains("agent.session.memory_review.interval_turns must be > 0"));
+    }
+
+    #[test]
+    fn memory_and_review_enabled_matrix_validates_only_active_limits() {
+        let raw = |memory_enabled: bool,
+                   review_enabled: bool,
+                   memory_char_limit: usize,
+                   user_char_limit: usize,
+                   interval_turns: usize| {
+            format!(
+                "{}\n\
+                 [agent.memory]\n\
+                 enabled = {memory_enabled}\n\
+                 memory_char_limit = {memory_char_limit}\n\
+                 user_char_limit = {user_char_limit}\n\n\
+                 [agent.session.memory_review]\n\
+                 enabled = {review_enabled}\n\
+                 interval_turns = {interval_turns}\n",
+                minimal_config_without_optional_defaults()
+            )
+        };
+
+        let disabled = parse_and_validate(&raw(false, false, 0, 0, 0)).unwrap();
+        assert!(!disabled.agent.memory.enabled);
+        assert!(!disabled.agent.session.memory_review.enabled);
+
+        let memory_only = parse_and_validate(&raw(true, false, 1, 1, 0)).unwrap();
+        assert!(memory_only.agent.memory.enabled);
+        assert!(!memory_only.agent.session.memory_review.enabled);
+
+        let incompatible = parse_and_validate(&raw(false, true, 0, 0, 1))
+            .unwrap_err()
+            .to_string();
+        assert!(incompatible.contains(
+            "agent.session.memory_review.enabled must be false when agent.memory.enabled is false"
+        ));
+
+        let invalid_review = parse_and_validate(&raw(true, true, 1, 1, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_review.contains("agent.session.memory_review.interval_turns must be > 0"));
+
+        let template: toml::Value =
+            toml::from_str(include_str!("../config.template.toml")).unwrap();
+        assert!(template
+            .get("agent")
+            .and_then(|agent| agent.get("memory"))
+            .and_then(|memory| memory.get("enabled"))
+            .is_none());
+        assert!(template
+            .get("agent")
+            .and_then(|agent| agent.get("session"))
+            .and_then(|session| session.get("memory_review"))
+            .and_then(|review| review.get("enabled"))
+            .is_none());
     }
 
     #[test]
@@ -5076,6 +5950,8 @@ service_name = "agent_claim_network"
         assert!(!cfg.router.embedding.model.is_empty());
         assert!(!cfg.router.embedding.api_key_env.is_empty());
         assert!(cfg.router.embedding.max_concurrency > 0);
+        assert_eq!(cfg.router.rerank.provider, RerankProvider::OpenAiResponses);
+        assert_eq!(cfg.router.rerank.endpoint, "https://api.openai.com/v1");
         assert!(!cfg.router.rerank.model.is_empty());
         assert!(!cfg.router.rerank.api_key_env.is_empty());
     }
@@ -5178,6 +6054,7 @@ listen = "127.0.0.1:8062"
     #[test]
     fn memory_config_defaults_enable_safety_scan() {
         let cfg = MemoryConfig::default();
+        assert!(cfg.enabled);
         assert_eq!(cfg.memory_char_limit, DEFAULT_MEMORY_CHAR_LIMIT);
         assert_eq!(cfg.user_char_limit, DEFAULT_USER_CHAR_LIMIT);
         assert!(cfg.memory_safety_scan);

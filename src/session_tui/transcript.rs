@@ -30,11 +30,19 @@ enum ActiveTimelineChunk {
     Fixed(Vec<Line<'static>>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackgroundToolUpdate {
+    Updated { was_flushed: bool },
+    AwaitingToolResult,
+    Ignored,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct TranscriptState {
     history: Vec<HistoryEntry>,
     active_user: Option<usize>,
     active_assistant: Option<usize>,
+    active_assistant_accepted_bytes: usize,
     activity: Option<String>,
     flushed_until: usize,
 }
@@ -140,6 +148,7 @@ impl TranscriptState {
         self.history.clear();
         self.active_user = None;
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         self.activity = None;
         self.flushed_until = 0;
     }
@@ -164,13 +173,24 @@ impl TranscriptState {
             .or(self.active_assistant)
             .unwrap_or(self.flushed_until);
         let mut chunks = Vec::new();
-        for entry in self.history.iter().skip(start) {
+        for (index, entry) in self.history.iter().enumerate().skip(start) {
             match entry {
                 HistoryEntry::Assistant(_) if has_active_turn => {
-                    chunks.push(ActiveTimelineChunk::Assistant(entry.display_lines(width)))
+                    let mut lines = entry.display_lines(width);
+                    if needs_blank_before_entry(&self.history, index) {
+                        lines.insert(0, Line::default());
+                    }
+                    chunks.push(ActiveTimelineChunk::Assistant(lines))
+                }
+                HistoryEntry::Status(_) if has_active_turn => {
+                    chunks.push(fixed_timeline_chunk(entry.display_lines(width), width))
                 }
                 HistoryEntry::Tool(_) if has_active_turn => {
-                    chunks.push(fixed_timeline_chunk(entry.live_status_lines(width), width))
+                    let mut lines = entry.live_status_lines(width);
+                    if needs_blank_before_entry(&self.history, index) {
+                        lines.insert(0, Line::default());
+                    }
+                    chunks.push(fixed_timeline_chunk(lines, width))
                 }
                 HistoryEntry::Tool(cell) if !cell.completed => {
                     chunks.push(fixed_timeline_chunk(entry.live_status_lines(width), width))
@@ -182,7 +202,13 @@ impl TranscriptState {
             }
         }
         if let Some(activity) = &self.activity {
-            chunks.push(fixed_timeline_chunk(vec![activity_line(activity)], width));
+            let mut lines = vec![activity_line(activity)];
+            // activity 不是 history entry，无法经过统一的 entry gap 判断；
+            // Warning / Status 后需在 live region 主动补回恰好一行间隔。
+            if matches!(self.history.last(), Some(HistoryEntry::Status(_))) {
+                lines.insert(0, Line::default());
+            }
+            chunks.push(fixed_timeline_chunk(lines, width));
         }
         if let Some(last_chunk) = chunks.last_mut() {
             match last_chunk {
@@ -206,6 +232,15 @@ impl TranscriptState {
         self.history.push(HistoryEntry::Error(ErrorCell {
             text: message.into(),
             leading_gap_after_flushed_user: true,
+            indent_continuations: true,
+        }));
+    }
+
+    pub(super) fn push_startup_error(&mut self, message: impl Into<String>) {
+        self.history.push(HistoryEntry::Error(ErrorCell {
+            text: message.into(),
+            leading_gap_after_flushed_user: true,
+            indent_continuations: false,
         }));
     }
 
@@ -214,6 +249,7 @@ impl TranscriptState {
             text: message.into(),
             // 活动 User flush 时已经保留一行；Turn failed 在下一批不能再补第二行。
             leading_gap_after_flushed_user: false,
+            indent_continuations: true,
         }));
     }
 
@@ -221,6 +257,15 @@ impl TranscriptState {
         self.history.push(HistoryEntry::Status(StatusCell {
             text: message.into(),
             leading_gap_after_flushed_user: false,
+        }));
+    }
+
+    pub(super) fn push_warning(&mut self, message: impl Into<String>) {
+        let leading_gap_after_flushed_user = self.active_user.is_none()
+            && matches!(self.history.last(), Some(HistoryEntry::User(_)));
+        self.history.push(HistoryEntry::Status(StatusCell {
+            text: message.into(),
+            leading_gap_after_flushed_user,
         }));
     }
 
@@ -233,11 +278,13 @@ impl TranscriptState {
 
     pub(super) fn push_user(&mut self, text: String) {
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         self.history.push(HistoryEntry::User(UserCell { text }));
     }
 
     pub(super) fn push_active_user(&mut self, text: String) {
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         let index = self.history.len();
         self.history.push(HistoryEntry::User(UserCell { text }));
         self.active_user = Some(index);
@@ -255,10 +302,12 @@ impl TranscriptState {
         self.history
             .push(HistoryEntry::Assistant(AssistantCell { text }));
         self.active_assistant = Some(index);
+        self.active_assistant_accepted_bytes = 0;
     }
 
     pub(super) fn push_historical_assistant(&mut self, text: String) {
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         self.history
             .push(HistoryEntry::Assistant(AssistantCell { text }));
     }
@@ -267,24 +316,65 @@ impl TranscriptState {
         if let Some(index) = self.active_assistant {
             if let Some(HistoryEntry::Assistant(cell)) = self.history.get_mut(index) {
                 cell.text = text;
+                self.active_assistant_accepted_bytes = cell.text.len();
                 if self.active_user.is_none() {
                     self.active_assistant = None;
+                    self.active_assistant_accepted_bytes = 0;
                 }
                 return;
             }
         }
 
+        let accepted_bytes = text.len();
         let index = self.history.len();
         self.history
             .push(HistoryEntry::Assistant(AssistantCell { text }));
         if self.active_user.is_some() {
             self.active_assistant = Some(index);
+            self.active_assistant_accepted_bytes = accepted_bytes;
         }
     }
 
-    pub(super) fn push_tool_started(&mut self, id: String, name: String, summary: String) {
+    pub(super) fn accept_active_assistant_output(&mut self) {
+        let Some(index) = self.active_assistant else {
+            return;
+        };
+        if let Some(HistoryEntry::Assistant(cell)) = self.history.get(index) {
+            self.active_assistant_accepted_bytes = cell.text.len();
+        }
+    }
+
+    pub(super) fn discard_active_assistant(&mut self) {
+        let Some(index) = self.active_assistant else {
+            return;
+        };
+        if self.active_assistant_accepted_bytes > 0 {
+            if let Some(HistoryEntry::Assistant(cell)) = self.history.get_mut(index) {
+                cell.text.truncate(self.active_assistant_accepted_bytes);
+            }
+            return;
+        }
         self.active_assistant = None;
+        if index.saturating_add(1) == self.history.len()
+            && matches!(self.history.last(), Some(HistoryEntry::Assistant(_)))
+        {
+            self.history.pop();
+        } else if let Some(HistoryEntry::Assistant(cell)) = self.history.get_mut(index) {
+            cell.text.clear();
+        }
+    }
+
+    pub(super) fn push_tool_started(
+        &mut self,
+        turn_id: Option<String>,
+        id: String,
+        name: String,
+        summary: String,
+    ) {
+        self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         self.history.push(HistoryEntry::Tool(ToolCell {
+            turn_id,
             id,
             name,
             summary: summary.clone(),
@@ -334,6 +424,7 @@ impl TranscriptState {
         }
 
         self.history.push(HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id,
             name: "tool".into(),
             summary,
@@ -347,6 +438,47 @@ impl TranscriptState {
             started_at: Instant::now(),
             file_change,
         }));
+    }
+
+    /// watcher 的终态不是第二个模型 tool result，只更新原 code_run 的展示投影。
+    /// 完成事件可能抢在原 ToolCallCompleted / ToolCallInterrupted 前到达，调用方需在
+    /// `AwaitingToolResult` 时暂存并于原 tool result 落地后重试。
+    pub(super) fn complete_background_tool(
+        &mut self,
+        turn_id: &str,
+        id: &str,
+        outcome: ToolExecutionOutcome,
+    ) -> BackgroundToolUpdate {
+        let Some((index, cell)) =
+            self.history
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find_map(|(index, entry)| match entry {
+                    HistoryEntry::Tool(cell)
+                        if cell.turn_id.as_deref() == Some(turn_id) && cell.id == id =>
+                    {
+                        Some((index, cell))
+                    }
+                    _ => None,
+                })
+        else {
+            return BackgroundToolUpdate::AwaitingToolResult;
+        };
+        if !cell.completed {
+            return BackgroundToolUpdate::AwaitingToolResult;
+        }
+        if !cell.interrupted && !matches!(cell.outcome, Some(ToolExecutionOutcome::ProcessRunning))
+        {
+            return BackgroundToolUpdate::Ignored;
+        }
+
+        cell.summary = format!("tool {} background_completed", cell.name);
+        cell.outcome = Some(outcome);
+        cell.progress_summary = None;
+        BackgroundToolUpdate::Updated {
+            was_flushed: index < self.flushed_until,
+        }
     }
 
     pub(super) fn interrupt_tool(&mut self, id: String, summary: String) {
@@ -365,6 +497,7 @@ impl TranscriptState {
         }
 
         self.history.push(HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id,
             name: "tool".into(),
             summary,
@@ -388,7 +521,9 @@ impl TranscriptState {
         reason: ToolCallSkipReason,
     ) {
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         self.history.push(HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id,
             name,
             summary,
@@ -406,6 +541,7 @@ impl TranscriptState {
 
     pub(super) fn push_shell_started(&mut self, command: String) {
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
         self.history
             .push(HistoryEntry::ShellCommand(ShellCommandCell::running(
                 command,
@@ -458,11 +594,13 @@ impl TranscriptState {
 
     pub(super) fn clear_active_assistant(&mut self) {
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
     }
 
     pub(super) fn commit_active_turn(&mut self) {
         self.active_user = None;
         self.active_assistant = None;
+        self.active_assistant_accepted_bytes = 0;
     }
 
     pub(super) fn release_active_user(&mut self) {
@@ -534,6 +672,15 @@ fn needs_blank_before_entry(history: &[HistoryEntry], index: usize) -> bool {
                     leading_gap_after_flushed_user: true,
                     ..
                 }))
+            )
+        )
+        || matches!(
+            (history.get(index.saturating_sub(1)), history.get(index)),
+            (
+                Some(HistoryEntry::Status(_)),
+                Some(
+                    HistoryEntry::Assistant(_) | HistoryEntry::Tool(_) | HistoryEntry::Error(_)
+                )
             )
         )
         || matches!(

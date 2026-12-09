@@ -19,7 +19,7 @@ use crate::supervisor::{self, SupervisorShutdownGuard, VerifiedSupervisorState};
 
 pub const DEFAULT_UPDATE_BRANCH: &str = "main";
 pub const DEFAULT_UPDATE_REPOSITORY_URL: &str =
-    "https://github.com/FTShare-Lab/agent-claim-network.git";
+    "https://github.com/nonconvex-tech/agent-claim-network.git";
 
 /// `acn update` 已完成 CLI 解析的输入。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,7 +195,7 @@ async fn infer_cargo_install_root(current_exe: &Path) -> anyhow::Result<PathBuf>
         .context("当前 acn 可执行文件没有父目录")?;
     if path_contains_component(current_exe, "Cellar") {
         anyhow::bail!(
-            "检测到当前 ACN 由 Homebrew 管理: {}\nacn update 不会修改 Homebrew Cellar；请改用:\n  brew upgrade acn",
+            "检测到当前 ACN 由 Homebrew 管理: {}\nacn update 不会修改 Homebrew Cellar；请改用:\n  brew upgrade nonconvex-tech/tap/acn",
             current_exe.display()
         );
     }
@@ -728,7 +728,7 @@ mod tests {
             .to_string();
 
         assert!(error.contains("Homebrew"));
-        assert!(error.contains("brew upgrade acn"));
+        assert!(error.contains("brew upgrade nonconvex-tech/tap/acn"));
     }
 
     #[test]

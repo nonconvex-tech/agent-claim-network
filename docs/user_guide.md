@@ -9,7 +9,7 @@
 推荐通过 Homebrew 安装：
 
 ```bash
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 ```
 
 该命令会安装 `acn`、`acn-router`、`acn-maintainer` 和 Maintainer Workbench；日常交互只需启动 `acn`。
@@ -40,7 +40,7 @@ maintainer_endpoint = ""
 router_endpoint = ""
 
 [agent.llm]
-provider = "openai_compatible_chat"
+provider = "openai_responses"
 endpoint = "https://your-llm-endpoint/v1"
 model = "your-model"
 api_key_env = "ACN_LLM_API_KEY"
@@ -50,12 +50,19 @@ api_key_env = "ACN_LLM_API_KEY"
 
 | 字段 | 含义 |
 | --- | --- |
-| `provider` | 请求协议，目前支持 `openai_compatible_chat` 和 `anthropic`；它不是厂商名。 |
+| `provider` | 请求协议，默认推荐 `openai_responses`；也支持 `openai_chat` 和 `anthropic`。 |
 | `endpoint` | 与所选协议兼容的 base URL 或完整请求 URL。OpenAI-compatible 的常见 base URL 形如 `https://llm.example.com/v1`，Anthropic-compatible 的常见 base URL 形如 `https://llm.example.com`。 |
 | `model` | 该服务实际接受的模型 ID。 |
 | `api_key_env` | 保存这个 LLM API key 的环境变量名，不是 key 本身。 |
 
 `provider`、`endpoint` 和 `model` 必须属于同一个兼容服务。`endpoint` 必须是绝对 HTTP(S) URL；`model` 不能为空。
+
+ACN 默认使用流式输出；流式失败时可能改用同协议的非流式请求重试，不会自动切换协议。
+
+`openai_responses` 和 `anthropic` 支持在同一模型的连续会话中保存并回传 Reasoning，但 TUI 只显示最终回答；切换协议或模型后会使用新的 Reasoning 上下文。
+
+
+`openai_chat` 不保留厂商扩展的 Reasoning；依赖这类上下文的模型建议使用 `openai_responses` 或 `anthropic`。Anthropic Thinking 的开关与预算配置见 [配置参数](config_parameters.md)。
 
 `agent_id` 只能使用小写字母、数字、`_` 和 `-`，在团队内应保持唯一。它还决定本地数据目录，开始使用后不要随意修改。
 
@@ -98,11 +105,11 @@ acn
 
 ### 单人模式
 
-保持 `maintainer_endpoint` 与 `router_endpoint` 为空即可。单人模式不发起团队请求，仍可使用完整 TUI、工具、Memory、Session、本地 Claim、Trace 和后台 Finalize Supervisor。
+保持 `maintainer_endpoint` 与 `router_endpoint` 为空即可。单人模式不发起团队请求，仍可使用完整 TUI、工具、Memory、Session、本地 Claim、Trace 和后台 Recap/Finalize Supervisor。
 
 ### 团队模式
 
-同时配置 `maintainer_endpoint` 与 `router_endpoint` 后，ACN 会在 Session 启动、恢复或执行 `/inbox` 时同步团队消息，也会在任务中按需查询 Router，并在 compact 或 finalize 后上传新的 Claim mirror。只配置其中一项会被拒绝。
+同时配置 `maintainer_endpoint` 与 `router_endpoint` 后，ACN 会在 Session 启动、恢复或执行 `/inbox` 时同步团队消息，也会在任务中按需查询 Router，并在后台 recap 或 finalize 形成本地知识后上传新的 Claim mirror。只配置其中一项会被拒绝。
 
 `acn_key_env` 是团队服务鉴权 key 的环境变量名，与主 LLM 和 Web Search 的 key 无关。团队启用鉴权时，使用管理员提供的 key；未启用时可以留空或省略。配置了变量名但没有设置值不会阻止启动，但开启鉴权的团队服务会拒绝请求。
 
@@ -110,7 +117,7 @@ acn
 
 ## Agent Upstream 与持久文件
 
-`upstream` 是 Agent 侧的一份运行与团队连接配置：它决定 Agent 身份、Router/Maintainer 地址、团队凭据来源和本地私有数据目录。名称只是本机别名，不是服务端团队 ID；Router 和 Maintainer 共同提供团队服务，但它们自身不选择 upstream。两个 endpoint 都留空时，这份配置对应单人模式。
+`upstream` 是 Agent 侧的一份运行与团队连接配置：它决定 Agent 身份、Router/Maintainer 地址、团队凭据来源和本地私有数据目录。名称只是本机别名，不是服务端团队 ID。两个 endpoint 都留空时，这份配置对应单人模式。
 
 顶层 `upstream` 决定 Agent 默认使用哪组 `[upstreams.<name>]`。也可以在启动时临时选择：
 
@@ -156,6 +163,8 @@ acn --config /path/to/config.toml --upstream team --cd /path/to/workspace
 acn --resume
 ```
 
+仍被其他 ACN 进程占用的 session 不会出现在 resume 列表中。`Finalizing` session 通常可以直接 Resume；如果仍由另一个前台进程收尾，ACN 会提示稍后重试。如果希望单独重试失败的 finalize，可以执行 `acn supervisor retry <session_id>`。
+
 ## TUI 交互
 
 直接输入任务并按 `Enter`。`Shift+Enter` 插入换行；流式生成或工具执行期间，`Ctrl+Enter` 会把不带附件、不会被识别为命令的普通文本作为 steer，在安全边界交给当前 turn。带附件的输入会进入普通队列。
@@ -163,24 +172,46 @@ acn --resume
 常用命令：
 
 - `/help`：显示内置帮助
-- `/compact`：手动压缩上下文
+- `/claim`：浏览、核对和修订本地自有 claim，回查关联 trace
+- `/compact`：手动压缩上下文；有未 recap 的 committed history 时会静默投递后台 Recap
 - `/copy`：复制最近一条 assistant 回复
 - `/exit`：结束当前 session，并把 finalize 交给后台 supervisor
-- `/inbox`：同步团队消息；单人模式会明确提示团队服务未配置
+- `/inbox`：同步并处理 inbox
 - `/mcp`：查看 MCP server、连接状态和工具
+- `/new`：先收尾当前 session，再刷新欢迎页并按正常启动流程创建新 session
 - `/ps`：查看、选择和终止当前 session 可见的受管进程
-- `/resume`：选择可恢复的 session
+- `/resume`：选择并切换到可恢复的 Closed/Interrupted session
 - `/skills`：查看当前 Agent upstream 的 Skill
 - `/subagents`：查看当前 session 的 subagents
 - `!cmd`：运行本地 shell 命令
 - `@path`：把文本、图片或 PDF 加入当前输入
+
+`/new` 会显示正常欢迎页，并执行与直接启动相同的 `inbox → prompt → create session → Open`；`/resume` 会先加载并显示目标既有历史、context 与 local claims，再在历史页面可见地同步 inbox；恢复过程不会替换已有历史消息或 system prompt。
+
+如果 inbox 之后的 system prompt 或 session runtime 创建失败，TUI 会明确显示没有 active session。此时只支持 `/new`、`/resume`、`/help` 和 `/exit`；其他输入会被拒绝且不会进入队列。初始化期间已经排队的草稿会恢复到输入框。
+
+handoff 成功后的目标 startup、历史加载和 inbox 期间允许继续输入，但内容只进入既有队列，在目标 `Open` 后按顺序发送。切换决定之前已经发起的旧 `/copy`、附件预览或剪贴板图片读取即使稍后完成，也不会把结果提示写进目标 transcript。
 
 附件相关按键：
 
 - `Ctrl+V`：粘贴剪贴板图片
 - `Ctrl+O`：预览光标所在的附件
 
+单个 `@` 文本文件默认最多完整内联 100,000 个字符，可通过 `[agent.tool].file_read_max_chars` 调整。
+
 `/mcp`、`/ps` 和 `/subagents` 是 live panel；在 turn 进行中也可以打开，关闭后返回原交互状态。
+
+### 查看与修订 claim
+
+在空闲时输入 `/claim` 打开本地知识面板，选择条目后按 `Enter` 查看完整判断、适用范围、证据摘要和来源。可以搜索不在当前页的条目，也可以查看 deprecated 条目。关联 trace 显示这条 claim 曾参与哪些任务，长任务文本分页展开。
+
+详情中按 `e` 编辑，`Ctrl+S` 保存，`Esc` 取消或返回。可以修订 name、statement、scope、evidence_summary、confidence 和 status；id、holder、创建时间和来源链不能修改。保存时若其他会话已经更新该 claim，会提示版本冲突，保留当前草稿供核对，不覆盖别人的新内容。关闭面板后回到原聊天输入。加载或保存期间也可按 `Esc` 返回；已经发起的保存会继续执行，失败会在聊天区提示。
+
+也可以直接用自然语言让主 Agent 读取或纠正已有 claim。它会通过同一个 `claim` 工具先读取，再带 revision 修订，不需要修改 YAML。新建 claim 和整理来源链仍由 compact/finalize 等知识流程完成。
+
+普通 session 的启动目录只含前 20 条摘要；完整判断和 trace 由工具按需读取。目录不会在会话中重写，后续读取能看到最新版本。历史 trace 记录形成和使用背景，不能证明后来修订的判断已通过验证。团队模式保存后通过既有同步流程上传 claim；单人模式只保存在当前 Agent 本地。
+
+升级前创建的 session 在 resume 时仍保留原 system prompt，其中包含旧的 claim 操作限制；resume 时聊天区会提示这一点。要使用完整的新工具指引，请开启新 session；`/claim` 面板可以直接操作现有本地条目。
 
 ## 团队连接状态
 
@@ -213,6 +244,19 @@ acn mcp add linear \
   --bearer-token-env-var LINEAR_API_KEY
 ```
 
+添加并登录 OAuth server：
+
+```bash
+acn mcp add oauth-server --url https://example.com/mcp
+acn mcp login oauth-server
+```
+
+常用可选项：
+
+- 服务方提供预注册 public client ID 时，添加 server 时传入 `--oauth-client-id <id>`。
+- SSH/headless 环境添加 server 时传入 `--oauth-credentials-store file`，登录时使用 `--no-browser`。
+- 服务方要求固定 redirect URI 时，添加 server 时传入 `--oauth-callback-port <port>`。
+
 添加单个 JSON 配置：
 
 ```bash
@@ -244,14 +288,20 @@ acn mcp status my-server
 acn mcp disable my-server
 acn mcp enable my-server
 acn mcp remove my-server
+acn mcp login my-server
+acn mcp login my-server --no-browser
+acn mcp logout my-server
 ```
 
 注意：
 
 - `-e KEY=VALUE` 会把值写入 `.mcp.json`，不要用于敏感 token。
 - stdio server 继承 ACN 进程权限，只添加可信命令。
-- 当前支持 stdio 与 Streamable HTTP；不支持 OAuth 登录、浏览器授权回调、SSE transport、自定义 HTTP headers 和 MCP elicitation。
-- 外部修改 `.mcp.json` 后需要重启 TUI。TUI 内启用或禁用 server 会持久化 `enabled` 字段。
+- bearer 与 OAuth 配置互斥；bearer server 不需要执行 `mcp login`。
+- OAuth access token 会在 MCP 调用前按授权服务器返回的有效期自动刷新；静态 bearer token 不会由 ACN 刷新。登录失效或修改 `--oauth-client-id` 后，重新执行 `acn mcp login <name>`。
+- `acn mcp logout <name>` 删除本地 OAuth 凭据；`remove` 同时删除配置和对应的本地凭据。
+- 当前不支持旧版独立 SSE transport、自定义 HTTP headers、OAuth client secret、device flow、MCP Tasks 与 MCP elicitation；Streamable HTTP 返回的 SSE event stream 正常支持。
+- `.mcp.json` 不会自动热加载；修改已有 server 后可在 `/mcp` 中 Reconnect，新增、删除或重命名 server 需要重启 TUI 后生效。
 
 ## 后台进程
 
@@ -259,15 +309,18 @@ acn mcp remove my-server
 
 进程属于创建它的 root session 或 subagent。turn 结束不会自动杀死仍在运行的受管进程；session finalize 会收束相应生命周期。
 
-## 退出与 Finalize Supervisor
+## 后台 Recap 与 Finalize Supervisor
 
-退出非空 session 时，ACN 通常将 recap、claim 和 trace 的 finalize 工作交给后台 supervisor；团队模式还会报告符合条件的 dispute，然后尽快归还终端。
+自动或手动 compact 只同步生成上下文 summary；有未 recap 的 committed history 时，会把冻结消息 target 静默投递为后台 Recap job。Recap 失败不影响已经成功的 compact，也不发送系统通知；后续 compact 或 Finalize 会继续覆盖剩余区间。
+
+退出或通过 `/new`、`/resume` 切走非空 session 时，ACN 通常把最终 recap、claim 和 trace 工作交给同一个 supervisor；团队模式还会报告符合条件的 dispute。Finalize job 持久化入队后，会话切换无需等待它执行完成。Finalize 比排队中的 Recap 优先，但不会打断已经开始的模型请求。
 
 查看任务：
 
 ```bash
 acn supervisor status
 acn supervisor jobs
+acn supervisor retry <session_id>
 ```
 
 停止 supervisor：
@@ -276,7 +329,9 @@ acn supervisor jobs
 acn supervisor stop
 ```
 
-使用自定义 `--config` 或 `--upstream` 启动时，查询 supervisor 也应传相同参数。
+使用自定义 `--config` 或 `--upstream` 启动时，管理 supervisor 也应传相同参数。
+
+`jobs` 会显示任务 kind；Recap 还会显示冻结 target。失败的 finalize 可按 session ID 重试，也可使用 `jobs` 显示的 job ID；`retry` 不用于 Recap。若 session 已进入 `Finalizing` 但尚未创建 job，也可用 session ID 恢复。配置、相关凭据或 ACN 版本变化后，下次启动对应 upstream 时会自动接管旧 supervisor 并继续未完成任务。supervisor 连续空闲 5 分钟后会自行退出。
 
 ## 会话维护与更新
 
@@ -288,12 +343,40 @@ acn session cleanup
 acn session cleanup --apply
 ```
 
-`update` 默认从 `https://github.com/FTShare-Lab/agent-claim-network.git` 更新 Cargo 安装的 `acn`、`acn-router` 和 `acn-maintainer`；`--url` 用于临时改为其他可信的 ACN Git 仓库。不传 `--branch` 时默认拉取 `main` branch。该命令会核对 Cargo 的安装记录，不修改 Homebrew Cellar；Homebrew 安装使用 `brew upgrade acn`。
-
-无论通过 Cargo 还是 Homebrew 替换 binary，新版 ACN 第一次需要 supervisor 时都会比较版本与构建提交。旧版或构建不一致的 supervisor 会在确认 PID 身份后被终止，其持久化 job 由新版 supervisor 恢复；运行中的 finalize 最多消耗一次重试机会。
+`acn update` 用于更新 Cargo 安装，`--url` 可临时指定其他可信仓库；Homebrew 安装请使用 `brew upgrade nonconvex-tech/tap/acn`。升级后 ACN 会自动更新后台 supervisor，并继续处理待完成任务。
 
 `session cleanup` 默认只预览；加 `--apply` 才会删除符合保留期与状态条件的旧 session。
 
 ## 团队管理页面
 
-团队模式下，Maintainer endpoint 同时提供知识管理页面。它用于查看 claim、dispute、policy、agent、outbox/send log、stale sweep、Router 查询和 HTTP audit。管理员鉴权与团队 key 配置见 [配置参数](config_parameters.md)。
+团队模式下，打开 Maintainer 地址的 `/app` 即可进入 Workbench。管理页面用于浏览团队 Claim 与 Agent、处理 Dispute 与 Policy、查看通知投递和 Sweep 历史，以及进行 Router 查询和请求审计。
+
+处理 Claim 争议时，可在 Disputes 页面进行人工处理，或启用 Maintainer 自裁决辅助分析。模式选择、操作流程与结果查看见 [Maintainer 自裁决说明](maintainer_auto_arbitration.md)。管理员鉴权与团队 key 配置见 [配置参数](config_parameters.md)。
+
+## Dream：后台整理 Claim
+
+Dream 在后台清理、查证和整合当前 Agent 自己持有的 Claim，提炼可复用知识，将没有复用价值或已完整整合的内容标记为废弃。它不读取私有 Memory，不处理 Dispute，也不代替 Policy 内化。
+
+在会话中输入 `/dream` 可手动启动。自动检查发生在新建或恢复会话时，此后每 4 小时检查一次；默认要求距上次成功执行至少 24 小时，且至少 5 条不同自有 Claim 有变化。手动执行绕过时间和数量门槛。后台优先处理 Finalize、Recap，再处理 Dream。
+
+```toml
+[agent.dream]
+enable = true
+min_interval_hours = 24
+```
+
+Dream 默认开启，关闭后手动和自动执行均停用。开启时 Supervisor 在退出 TUI 后仍保持运行，可用 `acn supervisor stop` 停止。停止时保存进度，已进入提交的修改会安全完成，下次启动后继续未完成任务。
+
+证据校准仅针对原置信度为 medium / low 的 Claim 按需进行；high 仍可参与清理和整合。找到明确适用的新证据才修订，查不到或仍不确定就保留原样。没有最低修改数量，也不保证每次覆盖全部知识。
+
+Dream 会自动应用通过检查和模型自复核的修改，无需逐项人工确认。每组成功后立即生效，后续失败会保留已有成果，重试避免重复执行。模型判断仍可能有误，可以通过修改记录核查。团队同步会先交付承接知识，再交付来源的废弃状态；本地生效与远端送达可能存在时间差。
+
+会话在后续输入时会获知 Claim 变化，并按当前任务需要读取最新内容，此前对话保持不变。其他会话、Inbox、Recap 和 Finalize 等引起的本地变化也适用这一行为。
+
+### 查看进度与结果
+
+`/dream` 会显示任务进度和完成状态；也可用 `acn supervisor jobs` 查看任务，用 `acn supervisor retry <job_id>` 重试失败任务。完成通知中的修改条目数与工具读取/运行记录数用于了解实际工作量，不代表查证通过数量。
+
+每次执行的记录位于 `<agent_home>/dream/<job_id>/`：`report.md` 汇总结果，`executions/` 中的 Markdown 说明可查看各组修改及依据。即使整轮失败，已经生效的修改仍有记录。
+
+较长的探索会自动压缩上下文，保留修改进度和证据，旧探索历史仍可按需查询。命令仅用于受限制的证据读取；macOS 使用系统隔离，Linux 需要 bubblewrap 及可用的 user namespaces。隔离不可用时仍可读取文件、Claim 和 Trace，命令执行不会退回无隔离模式。

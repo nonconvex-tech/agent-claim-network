@@ -1,8 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { setLanguage } from '../i18n'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { renderWorkbenchRoute } from '../app/test-utils'
-import { saveAdminSession } from '../features/auth/session'
+import { readAdminSession } from '../features/auth/session'
+import { seedAdminSession } from '../test/adminSession'
 import { formatDateTime } from '../lib/format'
 
 const targetedPolicy = {
@@ -146,12 +148,14 @@ const overviewResponse = {
 describe('PoliciesPage', () => {
   beforeEach(() => {
     window.sessionStorage.clear()
-    saveAdminSession('admin', 'Basic test')
+    window.localStorage.clear()
+    seedAdminSession()
     vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-05-20T00:00:00Z').getTime())
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const path = typeof input === 'string' ? input : input.toString()
+        if (path.endsWith('/api/admin-auth/status')) return new Response(JSON.stringify({ enabled: true, session: readAdminSession() }))
         if (path.endsWith('/api/policies')) {
           return new Response(JSON.stringify(policiesResponse))
         }
@@ -189,6 +193,17 @@ describe('PoliciesPage', () => {
     expect(screen.queryByRole('heading', { name: 'Publish Claim Attribute Update' })).not.toBeInTheDocument()
     expect(await screen.findByText('1 / 2 receipt ACKs')).toBeInTheDocument()
     expect(screen.getByText('2 receipt ACKs for broadcast')).toBeInTheDocument()
+    const before = JSON.stringify(policiesResponse)
+    act(() => setLanguage('zh'))
+    expect(screen.getByText('已收到 1 / 2 个接收确认')).toBeInTheDocument()
+    expect(screen.getByText('广播已收到 2 个接收确认')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Policy 历史' })).toBeInTheDocument()
+    const history = screen.getByRole('heading', { name: 'Policy 历史' }).closest('section')!
+    expect(within(history).getAllByText('活跃').length).toBeGreaterThan(0)
+    expect(within(history).getAllByText('废弃').length).toBeGreaterThan(0)
+    act(() => setLanguage('en'))
+    expect(screen.getByText('2 receipt ACKs for broadcast')).toBeInTheDocument()
+    expect(JSON.stringify(policiesResponse)).toBe(before)
   })
 
   it('shows updated time only for policies that have changed', async () => {

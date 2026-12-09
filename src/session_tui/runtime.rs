@@ -3,6 +3,7 @@
 //! 本模块负责把 start/turn/finalize 放进 tokio task，并用 turn id 过滤过期事件。
 //! UI 状态机只接收 `WorkerEvent`，不直接持有底层 worker 的回调细节。
 
+use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,11 @@ use crate::agent::{
 };
 use crate::claim::SessionId;
 use crate::mcp::connection_manager::McpRuntimeState;
+use crate::session::TurnJournalEventKind;
+use crate::session::{SessionResumeKind, SessionStoreError};
+use crate::supervisor::{
+    self, FinalizingResumeTakeover, FinalizingSessionDiagnostic, SupervisorLaunchConfig,
+};
 
 use super::input_queue::QueuedInput;
 
@@ -23,6 +29,12 @@ const UNALIGNED_JOURNAL_TURN_NOTICE: &str =
 const RESUME_HISTORY_REAL_USER_TURNS: usize = 10;
 
 pub(super) enum WorkerEvent {
+    DreamNotice(String),
+    ClaimListLoaded(u64, anyhow::Result<crate::agent::claims::ClaimListPage>),
+    ClaimLoaded(u64, anyhow::Result<crate::agent::claims::ClaimDetail>),
+    ClaimTracesLoaded(u64, anyhow::Result<crate::agent::claims::TraceListPage>),
+    ClaimTraceLoaded(u64, anyhow::Result<crate::agent::claims::TraceDetail>),
+    ClaimSaved(u64, anyhow::Result<crate::agent::claims::ClaimUpdateResult>),
     Session {
         task_id: Option<u64>,
         event: SessionEvent,
@@ -31,8 +43,22 @@ pub(super) enum WorkerEvent {
     ResumeListLoaded {
         sessions: Vec<crate::session::ResumedSessionSummary>,
     },
-    ResumeSessionLoaded {
-        result: anyhow::Result<ResumeSessionOutcome>,
+    ResumeListFailed(anyhow::Error),
+    ResumeFinalizingStarted {
+        session_id: SessionId,
+    },
+    ResumeSessionReserved {
+        result: Result<ResumeSessionReservation, ResumePreflightFailure>,
+    },
+    ResumeHistoryLoaded {
+        result: anyhow::Result<ResumeHistoryOutcome>,
+    },
+    ResumeInboxNotices {
+        events: Vec<SessionEvent>,
+    },
+    ResumeInboxFinished {
+        session: crate::session::SessionHandle,
+        had_notices: bool,
     },
     TurnFinished {
         turn_id: u64,
@@ -58,6 +84,10 @@ pub(super) enum WorkerEvent {
         task_id: u64,
         result: FinalizeEnqueueOutcome,
     },
+    RecapEnqueueFinished {
+        session_id: SessionId,
+        result: anyhow::Result<()>,
+    },
     McpOperationFinished {
         server_name: String,
         operation_id: u64,
@@ -70,9 +100,22 @@ pub(super) struct McpOperationOutcome {
     pub(super) error: Option<String>,
 }
 
-pub(super) struct ResumeSessionOutcome {
+pub(super) struct ResumeSessionReservation {
     pub(super) session: crate::session::SessionHandle,
-    pub(super) inbox_report: crate::agent::InboxProcessReport,
+    pub(super) runtime_lease: crate::session::SessionRuntimeLease,
+    pub(super) temporary_session_id: Option<SessionId>,
+    pub(super) resume_kind: SessionResumeKind,
+}
+
+pub(super) struct ResumePreflightFailure {
+    pub(super) error: anyhow::Error,
+    pub(super) finalizing_target: bool,
+    pub(super) foreground_finalizing: bool,
+    pub(super) target_session_id: SessionId,
+}
+
+pub(super) struct ResumeHistoryOutcome {
+    pub(super) session: crate::session::SessionHandle,
     pub(super) last_turns: Vec<crate::session::HistoricalTimelineTurn>,
     pub(super) turn_count: usize,
     pub(super) local_claim_count: Option<usize>,
@@ -453,12 +496,21 @@ impl SessionTaskState {
         &mut self,
         engine: SessionEngine,
         session: crate::session::SessionHandle,
+        runtime_lease: crate::session::SessionRuntimeLease,
         input: QueuedInput,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) {
         let turn_id = self.allocate_task_id();
         let (control, control_rx) = SessionTurnControl::channel();
-        let handle = spawn_turn_worker(engine, session, input, worker_tx, turn_id, control_rx);
+        let handle = spawn_turn_worker(
+            engine,
+            session,
+            runtime_lease,
+            input,
+            worker_tx,
+            turn_id,
+            control_rx,
+        );
         self.current = Some(ActiveSessionTask::Turn(Box::new(ActiveTurn::new(
             turn_id, handle, control,
         ))));
@@ -468,12 +520,21 @@ impl SessionTaskState {
         &mut self,
         engine: SessionEngine,
         session: crate::session::SessionHandle,
+        runtime_lease: crate::session::SessionRuntimeLease,
         command: String,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) {
         let task_id = self.allocate_task_id();
         let cancel = CancellationToken::new();
-        spawn_user_shell_worker(engine, session, command, worker_tx, task_id, cancel.clone());
+        spawn_user_shell_worker(
+            engine,
+            session,
+            runtime_lease,
+            command,
+            worker_tx,
+            task_id,
+            cancel.clone(),
+        );
         self.current = Some(ActiveSessionTask::UserShellCommand(ActiveShell::new(
             task_id, cancel,
         )));
@@ -483,45 +544,56 @@ impl SessionTaskState {
         &mut self,
         engine: SessionEngine,
         session: crate::session::SessionHandle,
+        runtime_lease: crate::session::SessionRuntimeLease,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) {
         let task_id = self.allocate_task_id();
         self.current = Some(ActiveSessionTask::Compact(task_id));
-        spawn_compact_worker(engine, session, worker_tx, task_id);
+        spawn_compact_worker(engine, session, runtime_lease, worker_tx, task_id);
     }
 
     pub(super) fn spawn_tracked_inbox(
         &mut self,
         engine: SessionEngine,
         session: crate::session::SessionHandle,
+        runtime_lease: crate::session::SessionRuntimeLease,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) {
         let task_id = self.allocate_task_id();
         self.current = Some(ActiveSessionTask::Inbox(task_id));
-        spawn_inbox_worker(engine, session, worker_tx, task_id);
+        spawn_inbox_worker(engine, session, runtime_lease, worker_tx, task_id);
     }
 
     pub(super) fn spawn_tracked_finalize(
         &mut self,
         engine: SessionEngine,
         session: crate::session::SessionHandle,
+        runtime_lease: crate::session::SessionRuntimeLease,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) {
         let task_id = self.allocate_task_id();
         self.current = Some(ActiveSessionTask::Finalize(task_id));
-        spawn_finalize_worker(engine, session, worker_tx, task_id);
+        spawn_finalize_worker(engine, session, runtime_lease, worker_tx, task_id);
     }
 
     pub(super) fn spawn_tracked_finalize_enqueue(
         &mut self,
         engine: SessionEngine,
         session: crate::session::SessionHandle,
+        runtime_lease: crate::session::SessionRuntimeLease,
         supervisor: crate::supervisor::SupervisorLaunchConfig,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) {
         let task_id = self.allocate_task_id();
         self.current = Some(ActiveSessionTask::Finalize(task_id));
-        spawn_finalize_enqueue_worker(engine, session, supervisor, worker_tx, task_id);
+        spawn_finalize_enqueue_worker(
+            engine,
+            session,
+            runtime_lease,
+            supervisor,
+            worker_tx,
+            task_id,
+        );
     }
 }
 
@@ -574,22 +646,134 @@ pub(super) fn spawn_resume_list_worker(
                 let _ = worker_tx.send(WorkerEvent::ResumeListLoaded { sessions });
             }
             Err(error) => {
-                let _ = worker_tx.send(WorkerEvent::ResumeSessionLoaded { result: Err(error) });
+                let _ = worker_tx.send(WorkerEvent::ResumeListFailed(error));
             }
         }
     })
 }
 
-pub(super) fn spawn_resume_open_worker(
+/// 切换前只取得目标 runtime lease 并完成现有 Resume metadata 校验。
+/// 历史读取与 inbox 都留到旧 session handoff 成功之后。
+pub(super) fn spawn_resume_preflight_worker(
     engine: SessionEngine,
     session_id: SessionId,
     temporary_session_id: Option<SessionId>,
+    supervisor: Option<SupervisorLaunchConfig>,
+    worker_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let target_was_finalizing = engine
+            .resume_target_status(&session_id)
+            .await
+            .is_ok_and(|status| status == crate::session::SessionStatus::Finalizing);
+        if target_was_finalizing {
+            let _ = worker_tx.send(WorkerEvent::ResumeFinalizingStarted {
+                session_id: session_id.clone(),
+            });
+        }
+        let mut finalizing_target = target_was_finalizing;
+        let mut foreground_finalizing = false;
+        let result: Result<ResumeSessionReservation, ResumePreflightFailure> = async {
+            let resumed = match engine.reserve_existing_session(&session_id).await {
+                Ok(resumed) => resumed,
+                Err(error) => {
+                    let runtime_locked = error
+                        .downcast_ref::<SessionStoreError>()
+                        .is_some_and(|error| {
+                            matches!(error, SessionStoreError::RuntimeLocked { .. })
+                        });
+                    let foreground_finalize = target_was_finalizing
+                        && runtime_locked
+                        && if let Some(supervisor) = supervisor.as_ref() {
+                            matches!(
+                                supervisor::diagnose_finalizing_session(
+                                    &supervisor.agent_home,
+                                    &session_id,
+                                )
+                                .await,
+                                Ok(FinalizingSessionDiagnostic::RunningWithoutJob)
+                            )
+                        } else {
+                            false
+                        };
+                    if foreground_finalize {
+                        foreground_finalizing = true;
+                        anyhow::bail!(
+                            "target session is finalizing in another foreground process"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            let resume_kind = resumed.kind;
+            finalizing_target =
+                target_was_finalizing || resumed.kind == SessionResumeKind::Finalizing;
+            if finalizing_target && !target_was_finalizing {
+                let _ = worker_tx.send(WorkerEvent::ResumeFinalizingStarted {
+                    session_id: session_id.clone(),
+                });
+            }
+            let mut session = resumed.session;
+            if resumed.kind == SessionResumeKind::Closed {
+                if let Some(supervisor) = supervisor.as_ref() {
+                    supervisor::reconcile_closed_session_for_resume(
+                        supervisor,
+                        session_id.clone(),
+                    )
+                    .await?;
+                }
+                session = engine.complete_closed_resume(session).await?;
+            } else if resumed.kind == SessionResumeKind::Finalizing {
+                let supervisor = supervisor.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "This session is still finalizing; wait for finalization to complete before resuming."
+                    )
+                })?;
+                match supervisor::resume_finalizing_session(supervisor, session_id.clone()).await? {
+                    FinalizingResumeTakeover::Opened { .. } => {}
+                    FinalizingResumeTakeover::ReopenClosed { .. } => {
+                        session.mark_open(chrono::Utc::now()).await?;
+                    }
+                    FinalizingResumeTakeover::WaitForFinalize { job_id: None } => {
+                        foreground_finalizing = true;
+                        anyhow::bail!("target session is finalizing in another foreground process")
+                    }
+                    FinalizingResumeTakeover::WaitForFinalize { job_id: Some(_) } => {
+                        anyhow::bail!("Supervisor returned an unresolved Finalize wait")
+                    }
+                }
+                session = engine.complete_finalizing_resume(&session_id).await?;
+                anyhow::ensure!(
+                    session.metadata.status == crate::session::SessionStatus::Open,
+                    "resume takeover completed without opening the target session"
+                );
+            }
+            anyhow::Ok(ResumeSessionReservation {
+                session,
+                runtime_lease: resumed.runtime_lease,
+                temporary_session_id,
+                resume_kind,
+            })
+        }
+        .await
+        .map_err(|error| ResumePreflightFailure {
+            error,
+            finalizing_target,
+            foreground_finalizing,
+            target_session_id: session_id,
+        });
+        let _ = worker_tx.send(WorkerEvent::ResumeSessionReserved { result });
+    })
+}
+
+/// handoff 后只读恢复目标历史、ctx 与 local claims；不执行 inbox，也不改写消息。
+pub(super) fn spawn_resume_history_worker(
+    engine: SessionEngine,
+    session: crate::session::SessionHandle,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = async {
-            let session = engine.reopen_existing_session(&session_id).await?;
-            let inbox_report = engine.process_inbox_for_resume(&session).await?;
             let messages = session.read_messages().await?;
             let journal_read = session.read_turn_journal().await;
             let (last_turns, journal_warning) =
@@ -615,22 +799,8 @@ pub(super) fn spawn_resume_open_worker(
                     None
                 }
             };
-            if let Some(temporary_session_id) = temporary_session_id {
-                match engine.delete_empty_session(&temporary_session_id).await {
-                    Ok(true) => {}
-                    Ok(false) => log::warn!(
-                        target: "session_tui",
-                        "Resume 后临时空 session 未被删除: {temporary_session_id}"
-                    ),
-                    Err(e) => log::warn!(
-                        target: "session_tui",
-                        "Resume 后删除临时空 session 失败 ({temporary_session_id}): {e:#}"
-                    ),
-                }
-            }
-            anyhow::Ok(ResumeSessionOutcome {
+            anyhow::Ok(ResumeHistoryOutcome {
                 session,
-                inbox_report,
                 last_turns,
                 turn_count,
                 local_claim_count,
@@ -639,7 +809,70 @@ pub(super) fn spawn_resume_open_worker(
             })
         }
         .await;
-        let _ = worker_tx.send(WorkerEvent::ResumeSessionLoaded { result });
+        let _ = worker_tx.send(WorkerEvent::ResumeHistoryLoaded { result });
+    })
+}
+
+/// 目标历史已经可见后执行 Resume inbox。失败提示交给 App 成组写入 transcript，
+/// 以保留 Resume 历史与 inbox notice 之间的可见空行；流程最终恢复 Open。
+pub(super) fn spawn_resume_inbox_worker(
+    engine: SessionEngine,
+    session: crate::session::SessionHandle,
+    worker_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let send_event = |event| {
+            let _ = worker_tx.send(WorkerEvent::Session {
+                task_id: None,
+                event,
+            });
+        };
+        send_event(SessionEvent::StatusChanged {
+            status: crate::agent::SessionRuntimeStatus::SyncingInbox,
+        });
+        send_event(SessionEvent::InboxStarted);
+        let mut notice_events = Vec::new();
+        let report = engine
+            .process_inbox_for_resume(&session, |event| {
+                if matches!(
+                    event,
+                    SessionEvent::Warning { .. } | SessionEvent::InboxFailed { .. }
+                ) {
+                    notice_events.push(event);
+                } else {
+                    send_event(event);
+                }
+            })
+            .await;
+        let had_notices = !notice_events.is_empty();
+        if had_notices {
+            let _ = worker_tx.send(WorkerEvent::ResumeInboxNotices {
+                events: notice_events,
+            });
+        }
+        if report.failures.is_empty() {
+            send_event(SessionEvent::InboxCompleted {
+                processed: report.total,
+                new_claim_ids: report.new_claim_ids.clone(),
+                updated_claim_ids: report.updated_claim_ids.clone(),
+                new_dispute_ids: report.new_dispute_ids.clone(),
+                deprecated_claim_ids: report.deprecated_claim_ids.clone(),
+            });
+        }
+        match engine.local_claim_count().await {
+            Ok(total) => send_event(SessionEvent::LocalClaimsUpdated { total }),
+            Err(error) => log::warn!(
+                target: "session_tui",
+                "Resume inbox 后刷新 local claim 计数失败: {error:#}"
+            ),
+        }
+        send_event(SessionEvent::StatusChanged {
+            status: crate::agent::SessionRuntimeStatus::Open,
+        });
+        let _ = worker_tx.send(WorkerEvent::ResumeInboxFinished {
+            session,
+            had_notices,
+        });
     })
 }
 
@@ -665,7 +898,7 @@ fn select_resume_history(
     }
 
     (
-        merge_resume_turns(canonical, journal, limit),
+        merge_resume_turns_by_time(messages, &projection, canonical, journal, limit),
         journal_has_read_warnings.then(|| TURN_JOURNAL_FALLBACK_WARNING.to_string()),
     )
 }
@@ -690,89 +923,105 @@ fn journal_covers_canonical_suffix(
         })
 }
 
+#[cfg(test)]
 fn merge_resume_turns(
     base: Vec<crate::session::HistoricalTimelineTurn>,
     journal: Vec<crate::session::HistoricalTimelineTurn>,
     limit: usize,
 ) -> Vec<crate::session::HistoricalTimelineTurn> {
-    let match_matrix = unique_resume_turn_matches(&base, &journal);
+    let base_times = vec![None; base.len()];
+    let journal_times = vec![None; journal.len()];
+    merge_resume_turns_with_times(base, journal, base_times, journal_times, limit)
+}
+
+fn merge_resume_turns_by_time(
+    messages: &[crate::session::SessionMessage],
+    projection: &crate::session::TurnJournalProjection,
+    canonical: Vec<crate::session::HistoricalTimelineTurn>,
+    journal: Vec<crate::session::HistoricalTimelineTurn>,
+    limit: usize,
+) -> Vec<crate::session::HistoricalTimelineTurn> {
+    let mut canonical_times = messages
+        .iter()
+        .rev()
+        .filter(|message| crate::session::is_real_user_message(message))
+        .take(canonical.len())
+        .map(|message| message.created_at)
+        .collect::<Vec<_>>();
+    canonical_times.reverse();
+    let canonical_times = canonical_times.into_iter().map(Some).collect();
+    let journal_times = journal
+        .iter()
+        .map(|turn| {
+            turn.turn_id.as_deref().and_then(|turn_id| {
+                projection
+                    .turns
+                    .iter()
+                    .find(|projected| projected.turn_id == turn_id)
+                    .and_then(|projected| {
+                        projected
+                            .accepted_at
+                            .or(projected.started_at)
+                            .or(projected.finished_at)
+                    })
+            })
+        })
+        .collect();
+    merge_resume_turns_with_times(canonical, journal, canonical_times, journal_times, limit)
+}
+
+fn merge_resume_turns_with_times(
+    base: Vec<crate::session::HistoricalTimelineTurn>,
+    journal: Vec<crate::session::HistoricalTimelineTurn>,
+    base_times: Vec<Option<DateTime<Utc>>>,
+    journal_times: Vec<Option<DateTime<Utc>>>,
+    limit: usize,
+) -> Vec<crate::session::HistoricalTimelineTurn> {
+    let match_matrix = resume_turn_matches(
+        &base,
+        &journal,
+        base_times.as_slice(),
+        journal_times.as_slice(),
+    );
     let matches = resume_turn_lcs_lengths(&match_matrix);
     let mut merged = Vec::with_capacity(base.len().saturating_add(journal.len()));
     let (mut base_index, mut journal_index) = (0usize, 0usize);
     while base_index < base.len() && journal_index < journal.len() {
         if match_matrix[base_index][journal_index] {
             if matches[base_index + 1][journal_index] == matches[base_index][journal_index] {
-                merged.push((base[base_index].clone(), ResumeTurnOrigin::Canonical));
+                merged.push((base[base_index].clone(), base_times[base_index]));
                 base_index = base_index.saturating_add(1);
             } else {
                 merged.push((
                     merge_matched_resume_turn(&base[base_index], &journal[journal_index]),
-                    ResumeTurnOrigin::Canonical,
+                    journal_times[journal_index].or(base_times[base_index]),
                 ));
                 base_index = base_index.saturating_add(1);
                 journal_index = journal_index.saturating_add(1);
             }
         } else if matches[base_index + 1][journal_index] >= matches[base_index][journal_index + 1] {
-            merged.push((base[base_index].clone(), ResumeTurnOrigin::Canonical));
+            merged.push((base[base_index].clone(), base_times[base_index]));
             base_index = base_index.saturating_add(1);
         } else {
             merged.push((
                 mark_unaligned_journal_turn(journal[journal_index].clone()),
-                ResumeTurnOrigin::UnalignedJournal,
+                journal_times[journal_index],
             ));
             journal_index = journal_index.saturating_add(1);
         }
     }
-    merged.extend(
-        base.into_iter()
-            .skip(base_index)
-            .map(|turn| (turn, ResumeTurnOrigin::Canonical)),
-    );
+    merged.extend(base.into_iter().zip(base_times).skip(base_index));
     merged.extend(
         journal
             .into_iter()
-            .skip(journal_index)
             .map(mark_unaligned_journal_turn)
-            .map(|turn| (turn, ResumeTurnOrigin::UnalignedJournal)),
+            .zip(journal_times)
+            .skip(journal_index),
     );
-    limit_merged_resume_turns(merged, limit)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResumeTurnOrigin {
-    Canonical,
-    UnalignedJournal,
-}
-
-fn limit_merged_resume_turns(
-    merged: Vec<(crate::session::HistoricalTimelineTurn, ResumeTurnOrigin)>,
-    limit: usize,
-) -> Vec<crate::session::HistoricalTimelineTurn> {
-    let canonical_count = merged
-        .iter()
-        .filter(|(_, origin)| *origin == ResumeTurnOrigin::Canonical)
-        .count();
-    let journal_count = merged.len().saturating_sub(canonical_count);
-    let canonical_to_skip = canonical_count.saturating_sub(limit);
-    let journal_capacity = limit.saturating_sub(canonical_count.min(limit));
-    let journal_to_skip = journal_count.saturating_sub(journal_capacity);
-    let (mut canonical_seen, mut journal_seen) = (0usize, 0usize);
-
-    merged
-        .into_iter()
-        .filter_map(|(turn, origin)| match origin {
-            ResumeTurnOrigin::Canonical => {
-                let keep = canonical_seen >= canonical_to_skip;
-                canonical_seen = canonical_seen.saturating_add(1);
-                keep.then_some(turn)
-            }
-            ResumeTurnOrigin::UnalignedJournal => {
-                let keep = journal_seen >= journal_to_skip;
-                journal_seen = journal_seen.saturating_add(1);
-                keep.then_some(turn)
-            }
-        })
-        .collect()
+    merged.sort_by_key(|(_, occurred_at)| *occurred_at);
+    let mut latest = merged.into_iter().rev().take(limit).collect::<Vec<_>>();
+    latest.reverse();
+    latest.into_iter().map(|(turn, _)| turn).collect()
 }
 
 fn resume_turn_lcs_lengths(matches: &[Vec<bool>]) -> Vec<Vec<usize>> {
@@ -791,46 +1040,52 @@ fn resume_turn_lcs_lengths(matches: &[Vec<bool>]) -> Vec<Vec<usize>> {
     lengths
 }
 
-fn unique_resume_turn_matches(
+fn resume_turn_matches(
     base: &[crate::session::HistoricalTimelineTurn],
     journal: &[crate::session::HistoricalTimelineTurn],
+    base_times: &[Option<DateTime<Utc>>],
+    journal_times: &[Option<DateTime<Utc>>],
 ) -> Vec<Vec<bool>> {
-    let compatible = base
-        .iter()
-        .map(|base_turn| {
+    base.iter()
+        .enumerate()
+        .map(|(base_index, base_turn)| {
             journal
                 .iter()
-                .map(|journal_turn| resume_turns_compatible(base_turn, journal_turn))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let base_match_counts = compatible
-        .iter()
-        .map(|row| row.iter().filter(|matched| **matched).count())
-        .collect::<Vec<_>>();
-    let journal_match_counts = (0..journal.len())
-        .map(|journal_index| compatible.iter().filter(|row| row[journal_index]).count())
-        .collect::<Vec<_>>();
-    compatible
-        .into_iter()
-        .enumerate()
-        .map(|(base_index, row)| {
-            row.into_iter()
                 .enumerate()
-                .map(|(journal_index, matched)| {
-                    matched
-                        && base_match_counts[base_index] == 1
-                        && journal_match_counts[journal_index] == 1
+                .map(|(journal_index, journal_turn)| {
+                    resume_turns_compatible(base_turn, journal_turn)
+                        && resume_turn_times_compatible(
+                            journal_turn,
+                            base_times.get(base_index).and_then(Option::as_ref),
+                            journal_times.get(journal_index).and_then(Option::as_ref),
+                        )
                 })
                 .collect()
         })
         .collect()
 }
 
+fn resume_turn_times_compatible(
+    journal: &crate::session::HistoricalTimelineTurn,
+    canonical_time: Option<&DateTime<Utc>>,
+    journal_time: Option<&DateTime<Utc>>,
+) -> bool {
+    journal.status.is_some()
+        || match (canonical_time, journal_time) {
+            (Some(canonical_time), Some(journal_time)) => journal_time <= canonical_time,
+            _ => true,
+        }
+}
+
 fn resume_turns_compatible(
     base: &crate::session::HistoricalTimelineTurn,
     journal: &crate::session::HistoricalTimelineTurn,
 ) -> bool {
+    if journal.status != Some(crate::session::TurnJournalStatus::Committed)
+        && (journal.status.is_some() || journal.assistant_text.is_none())
+    {
+        return false;
+    }
     resume_turn_user_identity_matches(base, journal)
         && match (&base.assistant_text, &journal.assistant_text) {
             (Some(base_text), Some(journal_text)) => base_text == journal_text,
@@ -904,45 +1159,91 @@ fn resume_fallback_journal_warning(
 fn spawn_turn_worker(
     engine: SessionEngine,
     mut session: crate::session::SessionHandle,
+    runtime_lease: crate::session::SessionRuntimeLease,
     input: QueuedInput,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     turn_id: u64,
     control_rx: SessionTurnControlReceiver,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let delegation_runtime_lease = runtime_lease.clone_for_worker();
+        let _runtime_lease = runtime_lease;
         let event_tx = worker_tx.clone();
+        let completion_event_tx = worker_tx.clone();
         let text = input.text().to_string();
         let skill_source_text = input.command_text().to_string();
         let attachments = input.attachments().to_vec();
-        let result = engine
-            .run_turn_with_attachments_and_skill_source_controlled(
-                &mut session,
-                text,
-                attachments,
-                Some(skill_source_text),
-                Some(control_rx),
-                move |event| {
-                    let _ = event_tx.send(WorkerEvent::Session {
-                        task_id: Some(turn_id),
-                        event,
-                    });
-                },
-            )
-            .await
-            .map(|_| session);
+        let result = async {
+            engine
+                .bind_delegation_runtime_lease(&session.metadata.id, delegation_runtime_lease)
+                .await?;
+            engine
+                .run_turn_with_attachments_and_skill_source_controlled(
+                    &mut session,
+                    text,
+                    attachments,
+                    Some(skill_source_text),
+                    Some(control_rx),
+                    move |event| {
+                        let _ = event_tx.send(WorkerEvent::Session {
+                            task_id: Some(turn_id),
+                            event,
+                        });
+                    },
+                )
+                .await?;
+            anyhow::Ok(session)
+        }
+        .await;
+        match engine.local_claim_count().await {
+            Ok(total) => {
+                let _ = completion_event_tx.send(WorkerEvent::Session {
+                    task_id: Some(turn_id),
+                    event: SessionEvent::LocalClaimsUpdated { total },
+                });
+            }
+            Err(error) => {
+                log::warn!(target: "agent", "turn 收束时刷新 local claim 计数失败: {error:#}");
+            }
+        }
         let _ = worker_tx.send(WorkerEvent::TurnFinished { turn_id, result });
     })
+}
+
+pub(super) fn spawn_recap_enqueue_worker(
+    supervisor: Option<crate::supervisor::SupervisorLaunchConfig>,
+    session_id: SessionId,
+    recap_end_index: usize,
+    worker_tx: mpsc::UnboundedSender<WorkerEvent>,
+) {
+    tokio::spawn(async move {
+        let result_session_id = session_id.clone();
+        let result = match supervisor {
+            Some(supervisor) => {
+                crate::supervisor::enqueue_recap(&supervisor, session_id, recap_end_index)
+                    .await
+                    .map(|_| ())
+            }
+            None => Err(anyhow::anyhow!("supervisor is not configured")),
+        };
+        let _ = worker_tx.send(WorkerEvent::RecapEnqueueFinished {
+            session_id: result_session_id,
+            result,
+        });
+    });
 }
 
 fn spawn_user_shell_worker(
     engine: SessionEngine,
     mut session: crate::session::SessionHandle,
+    runtime_lease: crate::session::SessionRuntimeLease,
     command: String,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     task_id: u64,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let _runtime_lease = runtime_lease;
         let event_tx = worker_tx.clone();
         let result = engine
             .run_user_shell_command(&mut session, command, cancel, move |event| {
@@ -960,10 +1261,12 @@ fn spawn_user_shell_worker(
 fn spawn_compact_worker(
     engine: SessionEngine,
     mut session: crate::session::SessionHandle,
+    runtime_lease: crate::session::SessionRuntimeLease,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     task_id: u64,
 ) {
     tokio::spawn(async move {
+        let _runtime_lease = runtime_lease;
         let event_tx = worker_tx.clone();
         let result = engine
             .compact_session_checkpoint(&mut session, move |event| {
@@ -986,10 +1289,12 @@ fn spawn_compact_worker(
 fn spawn_inbox_worker(
     engine: SessionEngine,
     session: crate::session::SessionHandle,
+    runtime_lease: crate::session::SessionRuntimeLease,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     task_id: u64,
 ) {
     tokio::spawn(async move {
+        let _runtime_lease = runtime_lease;
         let event_tx = worker_tx.clone();
         let result = engine
             .process_inbox_during_session(&session, move |event| {
@@ -1007,10 +1312,13 @@ fn spawn_inbox_worker(
 fn spawn_finalize_worker(
     engine: SessionEngine,
     mut session: crate::session::SessionHandle,
+    runtime_lease: crate::session::SessionRuntimeLease,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     task_id: u64,
 ) {
     tokio::spawn(async move {
+        let _runtime_lease = runtime_lease;
+        let session_id = session.metadata.id.clone();
         let event_tx = worker_tx.clone();
         let result = engine
             .finalize_session(&mut session, move |event| {
@@ -1021,6 +1329,9 @@ fn spawn_finalize_worker(
             })
             .await
             .map(|_| ());
+        if result.is_ok() {
+            engine.release_delegation_runtime_lease(&session_id);
+        }
         let _ = worker_tx.send(WorkerEvent::FinalizeFinished { task_id, result });
     });
 }
@@ -1028,17 +1339,30 @@ fn spawn_finalize_worker(
 fn spawn_finalize_enqueue_worker(
     engine: SessionEngine,
     mut session: crate::session::SessionHandle,
+    runtime_lease: crate::session::SessionRuntimeLease,
     supervisor: crate::supervisor::SupervisorLaunchConfig,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     task_id: u64,
 ) {
     tokio::spawn(async move {
+        let _runtime_lease = runtime_lease;
         match async {
+            let event_tx = worker_tx.clone();
+            let mut emit = move |event| {
+                let _ = event_tx.send(WorkerEvent::Session {
+                    task_id: Some(task_id),
+                    event,
+                });
+            };
+            engine
+                .mark_session_finalizing(&mut session, &mut emit)
+                .await?;
+            // 先收束 live/pending process 并持久化终态，再判断是否需要后台 recap；
+            // 否则 completion 尚未进入 journal 时会误走 TUI 前台 finalize。
             let metadata = session.read_metadata().await?;
-            if !finalize_needs_background_job(&metadata) {
+            if !finalize_needs_background_job(&session.paths.turn_events_jsonl, &metadata).await {
                 return anyhow::Ok(None);
             }
-            engine.mark_session_finalizing(&mut session).await?;
             let job_id =
                 crate::supervisor::enqueue_finalize(&supervisor, session.metadata.id.clone())
                     .await?;
@@ -1047,6 +1371,7 @@ fn spawn_finalize_enqueue_worker(
         .await
         {
             Ok(Some(job_id)) => {
+                engine.release_delegation_runtime_lease(&session.metadata.id);
                 let result = FinalizeEnqueueOutcome::Enqueued {
                     job_id,
                     session_id: session.metadata.id.clone(),
@@ -1055,6 +1380,7 @@ fn spawn_finalize_enqueue_worker(
             }
             Ok(None) => {
                 let event_tx = worker_tx.clone();
+                let session_id = session.metadata.id.clone();
                 let result = engine
                     .finalize_session(&mut session, move |event| {
                         let _ = event_tx.send(WorkerEvent::Session {
@@ -1064,6 +1390,9 @@ fn spawn_finalize_enqueue_worker(
                     })
                     .await
                     .map(|_| ());
+                if result.is_ok() {
+                    engine.release_delegation_runtime_lease(&session_id);
+                }
                 let _ = worker_tx.send(WorkerEvent::FinalizeFinished { task_id, result });
             }
             Err(error) => {
@@ -1077,8 +1406,25 @@ fn spawn_finalize_enqueue_worker(
     });
 }
 
-fn finalize_needs_background_job(metadata: &crate::session::SessionMetadata) -> bool {
-    metadata.message_count > metadata.recapped_until
+async fn finalize_needs_background_job(
+    turn_journal_path: &std::path::Path,
+    metadata: &crate::session::SessionMetadata,
+) -> bool {
+    if metadata.message_count > metadata.recapped_until {
+        return true;
+    }
+    let recap_until = metadata.recap_background_completion_until_seq.unwrap_or(0);
+    crate::session::read_session_turn_journal(turn_journal_path)
+        .await
+        .events
+        .iter()
+        .any(|event| {
+            event.seq > recap_until
+                && matches!(
+                    event.kind,
+                    TurnJournalEventKind::BackgroundProcessCompleted { .. }
+                )
+        })
 }
 
 #[cfg(test)]
@@ -1120,6 +1466,7 @@ mod tests {
             content: vec![SessionContentBlock::text("old session")],
             created_at: Utc::now(),
             model: "test-model".into(),
+            provider_replay: None,
         }];
 
         assert_eq!(
@@ -1149,6 +1496,7 @@ mod tests {
                 ],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -1156,6 +1504,7 @@ mod tests {
                 content: vec![SessionContentBlock::text("已检查")],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
         let journal_read = TurnJournalRead {
@@ -1223,6 +1572,7 @@ mod tests {
             ],
             created_at: now,
             model: "test-model".into(),
+            provider_replay: None,
         };
         let assistant = |index| SessionMessage {
             index,
@@ -1230,6 +1580,7 @@ mod tests {
             content: vec![SessionContentBlock::text("完成")],
             created_at: now,
             model: "test-model".into(),
+            provider_replay: None,
         };
         let messages = vec![
             user(0, "first"),
@@ -1334,6 +1685,7 @@ mod tests {
                 content: vec![SessionContentBlock::text(stored_text)],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -1341,6 +1693,7 @@ mod tests {
                 content: vec![SessionContentBlock::text("已检查目录")],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
         let journal_read = TurnJournalRead {
@@ -1403,6 +1756,7 @@ mod tests {
             content: vec![SessionContentBlock::text(text)],
             created_at: now,
             model: "test-model".into(),
+            provider_replay: None,
         };
         let messages = vec![
             message(0, SessionMessageRole::User, "仅存在于 canonical 的请求"),
@@ -1502,6 +1856,7 @@ mod tests {
                 content: vec![SessionContentBlock::text(request.clone())],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             });
             messages.push(SessionMessage {
                 index: message_index.saturating_add(1),
@@ -1509,6 +1864,7 @@ mod tests {
                 content: vec![SessionContentBlock::text(response.clone())],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             });
 
             let turn_id = format!("turn_{turn_number}");
@@ -1562,6 +1918,148 @@ mod tests {
     }
 
     #[test]
+    fn resume_history_repeated_user_text_keeps_latest_distinct_turns() {
+        let now = Utc::now();
+        let mut messages = Vec::new();
+        let mut events = Vec::new();
+        let mut seq = 1_u64;
+
+        for turn_number in 1..=10_usize {
+            let created_at = now
+                + chrono::Duration::seconds(i64::try_from(turn_number).expect("测试序号可转换"));
+            let response = "same response".to_string();
+            let message_index = turn_number.saturating_sub(1).saturating_mul(2);
+            messages.push(SessionMessage {
+                index: message_index,
+                role: SessionMessageRole::User,
+                content: vec![SessionContentBlock::text("继续")],
+                created_at,
+                model: "test-model".into(),
+                provider_replay: None,
+            });
+            messages.push(SessionMessage {
+                index: message_index.saturating_add(1),
+                role: SessionMessageRole::Assistant,
+                content: vec![SessionContentBlock::text(response.clone())],
+                created_at,
+                model: "test-model".into(),
+                provider_replay: None,
+            });
+
+            let turn_id = format!("turn_{turn_number}");
+            events.push(TurnJournalEvent {
+                seq,
+                turn_id: turn_id.clone(),
+                created_at,
+                kind: TurnJournalEventKind::UserInputAccepted {
+                    text: "继续".into(),
+                },
+            });
+            seq = seq.saturating_add(1);
+            events.push(TurnJournalEvent {
+                seq,
+                turn_id: turn_id.clone(),
+                created_at,
+                kind: TurnJournalEventKind::AssistantCompleted { text: response },
+            });
+            seq = seq.saturating_add(1);
+            events.push(TurnJournalEvent {
+                seq,
+                turn_id,
+                created_at,
+                kind: TurnJournalEventKind::TurnFinished {
+                    status: TurnJournalStatus::Committed,
+                },
+            });
+            seq = seq.saturating_add(1);
+        }
+
+        let failed_at = now + chrono::Duration::seconds(11);
+        events.push(TurnJournalEvent {
+            seq,
+            turn_id: "turn_11".into(),
+            created_at: failed_at,
+            kind: TurnJournalEventKind::UserInputAccepted {
+                text: "继续".into(),
+            },
+        });
+        events.push(TurnJournalEvent {
+            seq: seq.saturating_add(1),
+            turn_id: "turn_11".into(),
+            created_at: failed_at,
+            kind: TurnJournalEventKind::TurnFinished {
+                status: TurnJournalStatus::Failed,
+            },
+        });
+
+        let (turns, warning) = select_resume_history(
+            &messages,
+            TurnJournalRead {
+                events,
+                warnings: Vec::new(),
+            },
+            10,
+        );
+
+        assert!(warning.is_none());
+        assert_eq!(turns.len(), 10);
+        for (turn, turn_number) in turns[..9].iter().zip(2..=10) {
+            assert_eq!(
+                turn.turn_id.as_deref(),
+                Some(format!("turn_{turn_number}").as_str())
+            );
+            assert_eq!(turn.assistant_text.as_deref(), Some("same response"));
+        }
+        assert_eq!(turns[9].turn_id.as_deref(), Some("turn_11"));
+        assert_eq!(turns[9].status, Some(TurnJournalStatus::Failed));
+    }
+
+    #[test]
+    fn only_canonical_candidate_statuses_match_resume_turns() {
+        let turn = |status| crate::session::HistoricalTimelineTurn {
+            turn_id: None,
+            user_text: "继续".into(),
+            canonical_user_content_hash: None,
+            assistant_text: Some("完成".into()),
+            assistant_completed: true,
+            status,
+            tool_calls: Vec::new(),
+            timeline_items: Vec::new(),
+            user_steers: Vec::new(),
+            recovery_notice: None,
+            turn_status_detail: None,
+        };
+        let canonical = turn(Some(TurnJournalStatus::Committed));
+
+        assert!(resume_turns_compatible(&canonical, &turn(None)));
+        assert!(resume_turns_compatible(
+            &canonical,
+            &turn(Some(TurnJournalStatus::Committed))
+        ));
+        let mut unfinished_without_assistant = turn(None);
+        unfinished_without_assistant.assistant_text = None;
+        unfinished_without_assistant.assistant_completed = false;
+        assert!(!resume_turns_compatible(
+            &canonical,
+            &unfinished_without_assistant
+        ));
+        let canonical_time = Utc::now();
+        let later_uncommitted_time = canonical_time + chrono::Duration::seconds(1);
+        assert!(!resume_turn_times_compatible(
+            &turn(None),
+            Some(&canonical_time),
+            Some(&later_uncommitted_time),
+        ));
+        for status in [
+            TurnJournalStatus::Failed,
+            TurnJournalStatus::Cancelled,
+            TurnJournalStatus::InterruptedByUser,
+        ] {
+            assert!(!resume_turns_compatible(&canonical, &turn(Some(status))));
+        }
+    }
+
+    #[test]
     fn resume_history_silently_merges_journal_turn_without_terminal_event() {
         let now = Utc::now();
         let messages = vec![
@@ -1571,6 +2069,7 @@ mod tests {
                 content: vec![SessionContentBlock::text("request")],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -1578,6 +2077,7 @@ mod tests {
                 content: vec![SessionContentBlock::text("partial response")],
                 created_at: now,
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
         let journal_read = TurnJournalRead {
@@ -1610,6 +2110,7 @@ mod tests {
     #[test]
     fn ambiguous_duplicate_user_text_keeps_journal_diff_separate() {
         let canonical_turn = || crate::session::HistoricalTimelineTurn {
+            turn_id: None,
             user_text: "重试".into(),
             canonical_user_content_hash: None,
             assistant_text: None,
@@ -1644,8 +2145,10 @@ mod tests {
             output_preview: None,
             output_truncated: false,
             file_change: Some(change),
+            background_completion: None,
         };
         let journal = crate::session::HistoricalTimelineTurn {
+            turn_id: Some("turn_1".into()),
             user_text: "重试".into(),
             canonical_user_content_hash: None,
             assistant_text: None,
@@ -1676,6 +2179,7 @@ mod tests {
     #[test]
     fn missing_journal_assistant_is_explicit_recovery_content_without_fabricated_timeline_order() {
         let canonical = crate::session::HistoricalTimelineTurn {
+            turn_id: None,
             user_text: "改文件".into(),
             canonical_user_content_hash: None,
             assistant_text: Some("canonical 最终回复".into()),
@@ -1702,8 +2206,10 @@ mod tests {
             output_preview: None,
             output_truncated: false,
             file_change: None,
+            background_completion: None,
         };
         let journal = crate::session::HistoricalTimelineTurn {
+            turn_id: Some("turn_1".into()),
             user_text: "改文件".into(),
             canonical_user_content_hash: None,
             assistant_text: None,
@@ -1746,6 +2252,7 @@ mod tests {
     #[test]
     fn missing_journal_assistant_without_timeline_renders_canonical_once() {
         let canonical = crate::session::HistoricalTimelineTurn {
+            turn_id: None,
             user_text: "恢复请求".into(),
             canonical_user_content_hash: None,
             assistant_text: Some("canonical 完整回复".into()),
@@ -1758,6 +2265,7 @@ mod tests {
             turn_status_detail: None,
         };
         let journal = crate::session::HistoricalTimelineTurn {
+            turn_id: Some("turn_1".into()),
             user_text: "恢复请求".into(),
             canonical_user_content_hash: None,
             assistant_text: None,
@@ -1792,6 +2300,7 @@ mod tests {
     #[test]
     fn missing_journal_assistant_with_incomplete_tool_keeps_recovery_in_scrollback() {
         let canonical = crate::session::HistoricalTimelineTurn {
+            turn_id: None,
             user_text: "恢复请求".into(),
             canonical_user_content_hash: None,
             assistant_text: Some("canonical 工具后回复".into()),
@@ -1818,8 +2327,10 @@ mod tests {
             output_preview: None,
             output_truncated: false,
             file_change: None,
+            background_completion: None,
         };
         let journal = crate::session::HistoricalTimelineTurn {
+            turn_id: Some("turn_1".into()),
             user_text: "恢复请求".into(),
             canonical_user_content_hash: None,
             assistant_text: None,
@@ -1856,48 +2367,85 @@ mod tests {
     }
 
     #[test]
-    fn resume_limit_prioritizes_duplicate_canonical_turns_over_unaligned_journal_turns() {
-        let canonical = ["canonical 回复一", "canonical 回复二"]
-            .into_iter()
-            .map(|assistant| crate::session::HistoricalTimelineTurn {
-                user_text: "重试".into(),
-                canonical_user_content_hash: None,
-                assistant_text: Some(assistant.into()),
-                assistant_completed: true,
-                status: Some(TurnJournalStatus::Committed),
-                tool_calls: Vec::new(),
-                timeline_items: Vec::new(),
-                user_steers: Vec::new(),
-                recovery_notice: None,
-                turn_status_detail: None,
-            })
-            .collect::<Vec<_>>();
-        let journal = (0..2)
-            .map(|_| crate::session::HistoricalTimelineTurn {
-                user_text: "重试".into(),
-                canonical_user_content_hash: None,
-                assistant_text: None,
-                assistant_completed: false,
-                status: Some(TurnJournalStatus::InterruptedByUser),
-                tool_calls: Vec::new(),
-                timeline_items: Vec::new(),
-                user_steers: Vec::new(),
-                recovery_notice: None,
-                turn_status_detail: None,
-            })
-            .collect::<Vec<_>>();
+    fn resume_limit_uses_turn_time_when_unaligned_sources_cannot_be_ordered_by_lcs() {
+        let now = Utc::now();
+        let mut messages = Vec::new();
+        for index in 0..10usize {
+            let created_at = now + chrono::Duration::seconds(100 + i64::try_from(index).unwrap());
+            messages.push(SessionMessage {
+                index: index.saturating_mul(2),
+                role: SessionMessageRole::User,
+                content: vec![SessionContentBlock::text(format!("canonical {index}"))],
+                created_at,
+                model: "test-model".into(),
+                provider_replay: None,
+            });
+            messages.push(SessionMessage {
+                index: index.saturating_mul(2).saturating_add(1),
+                role: SessionMessageRole::Assistant,
+                content: vec![SessionContentBlock::text(format!("answer {index}"))],
+                created_at,
+                model: "test-model".into(),
+                provider_replay: None,
+            });
+        }
+        let event = |seq, turn_id: &str, created_at, kind| TurnJournalEvent {
+            seq,
+            turn_id: turn_id.into(),
+            created_at,
+            kind,
+        };
+        let failed = || TurnJournalEventKind::TurnFinished {
+            status: TurnJournalStatus::Failed,
+        };
+        let new_at = now + chrono::Duration::seconds(200);
+        let events = vec![
+            event(
+                1,
+                "old_turn",
+                now,
+                TurnJournalEventKind::UserInputAccepted {
+                    text: "journal old".into(),
+                },
+            ),
+            event(2, "old_turn", now, failed()),
+            event(
+                3,
+                "new_turn",
+                new_at,
+                TurnJournalEventKind::UserInputAccepted {
+                    text: "journal new".into(),
+                },
+            ),
+            event(4, "new_turn", new_at, failed()),
+        ];
 
-        let merged = merge_resume_turns(canonical, journal, 2);
-
-        assert_eq!(merged.len(), 2);
-        assert_eq!(
-            merged
-                .iter()
-                .filter_map(|turn| turn.assistant_text.as_deref())
-                .collect::<Vec<_>>(),
-            vec!["canonical 回复一", "canonical 回复二"]
+        let (turns, warning) = select_resume_history(
+            &messages,
+            TurnJournalRead {
+                events,
+                warnings: vec![TurnJournalWarning {
+                    line: Some(21),
+                    message: "damaged tail".into(),
+                }],
+            },
+            10,
         );
-        assert!(merged.iter().all(|turn| turn.recovery_notice.is_none()));
+
+        assert!(warning.is_some());
+        assert_eq!(turns.len(), 10);
+        assert_eq!(
+            turns.first().map(|turn| turn.user_text.as_str()),
+            Some("canonical 1")
+        );
+        assert_eq!(
+            turns.last().map(|turn| turn.user_text.as_str()),
+            Some("journal new")
+        );
+        assert_eq!(
+            turns.last().and_then(|turn| turn.status),
+            Some(TurnJournalStatus::Failed)
+        );
     }
 
     #[test]
@@ -1909,6 +2457,7 @@ mod tests {
             content: vec![SessionContentBlock::text(text)],
             created_at: now,
             model: "test-model".into(),
+            provider_replay: None,
         };
         let messages = vec![
             message(0, SessionMessageRole::User, "first"),
@@ -2000,8 +2549,9 @@ mod tests {
         assert!(interrupted.tool_calls[0].file_change.is_some());
     }
 
-    #[test]
-    fn finalize_background_job_only_needed_for_unrecapped_messages() {
+    #[tokio::test]
+    async fn finalize_background_job_covers_unrecapped_messages_and_completions() {
+        let temp = tempfile::tempdir().unwrap();
         let mut metadata = crate::session::SessionMetadata {
             id: SessionId::from_str("session_1234abcd").unwrap(),
             agent_id: AgentId::new("agent-a").unwrap(),
@@ -2015,17 +2565,46 @@ mod tests {
             message_count: 2,
             finalized_at: None,
             recapped_until: 2,
+            provider_background_completion_until_seq: Some(0),
+            recap_background_completion_until_seq: Some(0),
             compaction: None,
         };
+        let paths = crate::session::SessionPaths::new(temp.path(), &metadata.id);
+        tokio::fs::create_dir_all(&paths.dir).await.unwrap();
 
-        assert!(!finalize_needs_background_job(&metadata));
+        assert!(!finalize_needs_background_job(&paths.turn_events_jsonl, &metadata).await);
 
         metadata.recapped_until = 1;
-        assert!(finalize_needs_background_job(&metadata));
+        assert!(finalize_needs_background_job(&paths.turn_events_jsonl, &metadata).await);
 
         metadata.message_count = 0;
         metadata.recapped_until = 0;
-        assert!(!finalize_needs_background_job(&metadata));
+        assert!(!finalize_needs_background_job(&paths.turn_events_jsonl, &metadata).await);
+
+        let mut writer = crate::session::TurnJournalWriter::open(paths.turn_events_jsonl.clone())
+            .await
+            .unwrap();
+        let completion = writer
+            .append(
+                "turn-background",
+                Utc::now(),
+                TurnJournalEventKind::BackgroundProcessCompleted {
+                    tool_use_id: "tool-background".into(),
+                    process_id: "process-background".into(),
+                    instance_id: 7,
+                    status: "finished".into(),
+                    exit_code: Some(0),
+                    signal: None,
+                    success: true,
+                },
+                crate::session::TurnJournalFlush::Immediate,
+            )
+            .await
+            .unwrap();
+        assert!(finalize_needs_background_job(&paths.turn_events_jsonl, &metadata).await);
+
+        metadata.recap_background_completion_until_seq = Some(completion.seq);
+        assert!(!finalize_needs_background_job(&paths.turn_events_jsonl, &metadata).await);
     }
 
     #[tokio::test]
@@ -2168,4 +2747,178 @@ mod tests {
         assert_eq!(restored.expanded_text(), pasted);
         active.handle.abort();
     }
+}
+
+/// 后台请求不占用前台 turn，也不把自动检查结果刷入聊天记录。
+pub(super) fn spawn_dream_worker(
+    config: SupervisorLaunchConfig,
+    workspace: std::path::PathBuf,
+    manual: bool,
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+) {
+    tokio::spawn(async move {
+        let report = match supervisor::check_dream(&config, workspace, manual).await {
+            Ok(report) => report,
+            Err(error) => {
+                if manual {
+                    let _ = tx.send(WorkerEvent::DreamNotice(format!(
+                        "Dream 请求失败：{error:#}"
+                    )));
+                } else {
+                    log::warn!(target:"session_tui","Dream startup check failed: {error:#}");
+                }
+                return;
+            }
+        };
+        if !manual {
+            return;
+        }
+        let _ = tx.send(WorkerEvent::DreamNotice(match &report.job_id {
+            Some(id) => format!("{} · {id}", report.message),
+            None => report.message.clone(),
+        }));
+        let Some(id) = report.job_id else {
+            return;
+        };
+        let mut previous = ("queued".to_string(), 0, None);
+        loop {
+            tokio::select! {
+                _=tx.closed()=>return,
+                _=tokio::time::sleep(std::time::Duration::from_secs(2))=>{}
+            }
+            match supervisor::supervisor_jobs(&config.agent_home).await {
+                Ok(jobs) => {
+                    if let Some(job) = jobs.iter().find(|job| job.id == id) {
+                        let current = (job.status.clone(), job.attempts, job.last_error.clone());
+                        if current != previous {
+                            let completion = if job.status == "succeeded" {
+                                match supervisor::dream_completion_summary(
+                                    &config.agent_home,
+                                    &job.id,
+                                )
+                                .await
+                                {
+                                    Ok(summary) => summary,
+                                    Err(error) => {
+                                        log::warn!(target:"session_tui", "Dream completion summary unavailable: {error:#}");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let _ = tx.send(WorkerEvent::DreamNotice(dream_progress_notice(
+                                job,
+                                completion.as_ref(),
+                            )));
+                            previous = current;
+                        }
+                        if job.status == "succeeded" || job.status == "failed" {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(WorkerEvent::DreamNotice(format!(
+                        "Dream 状态读取失败：{error:#}"
+                    )));
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn dream_progress_notice(
+    job: &supervisor::SupervisorJobView,
+    completion: Option<&supervisor::DreamCompletionSummary>,
+) -> String {
+    let max = crate::config::DEFAULT_SUPERVISOR_JOB_MAX_ATTEMPTS;
+    let state = match job.status.as_str() {
+        "running" => format!("运行中（第 {}/{max} 次）", job.attempts),
+        "queued" if job.attempts > 0 => format!("等待重试（已尝试 {}/{max} 次）", job.attempts),
+        "queued" => "等待执行".into(),
+        "succeeded" => match completion {
+            Some(summary) => format!(
+                "已完成 · 修改 {} 条 · 读取/运行记录 {} 份",
+                summary.changed_claims, summary.exploration_receipts
+            ),
+            None => "已完成".into(),
+        },
+        "failed" => "失败".into(),
+        other => other.to_string(),
+    };
+    let error = if job.status == "succeeded" {
+        None
+    } else {
+        job.last_error.as_ref()
+    };
+    format!(
+        "Dream {} · {state}{}",
+        job.id,
+        error
+            .map(|e| {
+                let hint = if e.contains("Dream safety")
+                    && (e.contains("JSON") || e.contains("output invalid"))
+                {
+                    "内容复核输出未通过校验；"
+                } else {
+                    ""
+                };
+                format!("；上次原因：{hint}{e}")
+            })
+            .unwrap_or_default()
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn dream_progress_keeps_retry_reason_and_clears_it_on_success() {
+    let mut job = supervisor::SupervisorJobView {
+        id: "job_example".into(),
+        agent_id: None,
+        kind: "dream".into(),
+        session_id: None,
+        recap_end_index: None,
+        status: "running".into(),
+        created_at: chrono::Utc::now(),
+        started_at: None,
+        finished_at: None,
+        attempts: 2,
+        manual_retries: 0,
+        last_error: Some("temporary provider failure".into()),
+    };
+    let notice = dream_progress_notice(&job, None);
+    assert!(
+        notice.contains("运行中（第 2/5 次）") && notice.contains("temporary provider failure")
+    );
+    job.status = "queued".into();
+    assert!(dream_progress_notice(&job, None).contains("等待重试"));
+    job.status = "succeeded".into();
+    assert_eq!(
+        dream_progress_notice(&job, None),
+        "Dream job_example · 已完成"
+    );
+    let summary = supervisor::DreamCompletionSummary {
+        changed_claims: 0,
+        exploration_receipts: 0,
+    };
+    assert_eq!(
+        dream_progress_notice(&job, Some(&summary)),
+        "Dream job_example · 已完成 · 修改 0 条 · 读取/运行记录 0 份"
+    );
+    let summary = supervisor::DreamCompletionSummary {
+        changed_claims: 2,
+        exploration_receipts: 3,
+    };
+    let notice = dream_progress_notice(&job, Some(&summary));
+    assert!(
+        notice.contains("修改 2 条")
+            && notice.contains("记录 3 份")
+            && !notice.contains("temporary provider failure")
+    );
+    job.status = "failed".into();
+    job.last_error = Some("Dream safety output invalid after one calibration".into());
+    let notice = dream_progress_notice(&job, None);
+    assert!(notice.contains("失败") && notice.contains("内容复核输出未通过校验"));
 }

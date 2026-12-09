@@ -12,13 +12,15 @@
 <p align="center">
   <img alt="license: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg">
   <img alt="rust 1.90" src="https://img.shields.io/badge/rust-1.90-orange.svg">
-  <img alt="version 0.2.1" src="https://img.shields.io/badge/version-0.2.1-brightgreen.svg">
+  <img alt="version 0.3.3" src="https://img.shields.io/badge/version-0.3.3-brightgreen.svg">
   <a href="README_EN.md"><img alt="English README" src="https://img.shields.io/badge/README-English-blue.svg"></a>
 </p>
 
 <p align="center">
   <a href="#简介">简介</a> ·
+  <a href="#deepseek-harness-插件">DSH 插件</a> ·
   <a href="#能干什么">能干什么</a> ·
+  <a href="#deepswe-评测">DeepSWE 评测</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#记忆与-claim">记忆与 Claim</a> ·
   <a href="#接入团队之后">接入团队之后</a> ·
@@ -33,7 +35,7 @@
 
 这段演示中，当前 Agent 发现销售明细里的西部收入尚未回填，先通过团队检索服务 Router 找到另一位 Agent 已沉淀的两条可复用判断（Claim）：数据在 09:30 后才完整，缺失字段的合计必须标为“暂定”；随后按这些团队口径修改日报，并把文件 diff 展示出来。
 
-如需浏览团队协作界面，可查看 [Web 界面预览](https://ftshare-lab.github.io/agent-claim-network/)；页面使用模拟服务端和虚构数据。
+如需浏览团队协作界面，可查看 [Web 界面预览](https://nonconvex-tech.github.io/agent-claim-network/)；页面使用模拟服务端和虚构数据。
 
 ## 简介
 
@@ -43,8 +45,11 @@
 
 团队服务（Router、Maintainer）是仓库里另外两个可执行文件，按需部署。两个地址都留空，就是单人模式：功能齐全，只是不连团队服务。
 
-> [!WARNING]
-> ACN 会在本机执行命令、读写文件，**不是沙箱**。stdio 类型的 MCP server 也继承 ACN 进程权限。请在信任的工作目录里使用，只接入信任的工具。
+## DeepSeek Harness 插件
+
+如果你使用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)，可以通过 [ACN 插件](https://github.com/nonconvex-tech/dsh-plugin-acn)在会话中积累和复用 Claim，并接入团队分享经验。在 DSH 的「插件 → 添加插件」中填写 [`@ftai/dsh-plugin-acn`](https://www.npmjs.com/package/@ftai/dsh-plugin-acn)，安装并启用即可；配置步骤见[插件使用指南](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/user_guide.md)。
+
+插件提供 Agent 端功能。团队使用时，Router 和 Maintainer 仍需由团队自行部署；单人使用无需部署团队服务。插件不管理私有 Memory，支持 Apple Silicon Mac（macOS 13 及以上）和 Windows，具体兼容范围见[插件文档](https://github.com/nonconvex-tech/dsh-plugin-acn/blob/main/docs/dsh-compat.md)。
 
 ## 能干什么
 
@@ -56,9 +61,31 @@
 - `/exit` 后复盘进后台，终端马上归还
 - 子代理可并行干活：创建、等待、插话、看进度都在 TUI 里
 - 支持 MCP（stdio / Streamable HTTP，进程内共享连接）和 Skill（`/技能名` 显式注入）
-- 主对话支持 Anthropic 与 OpenAI-compatible；流式中断会自动改走非流式重试
+- 主对话支持 Anthropic Messages、OpenAI-compatible Chat Completions 与 Responses；流式中断会自动改走同协议非流式重试
 
 更详细的交互说明见 [使用指南](docs/user_guide.md)。
+
+## DeepSWE 评测
+
+基于 **[ACN v0.2.5](https://github.com/nonconvex-tech/agent-claim-network/releases/tag/v0.2.5)** 的评测设计、结果和复跑工具已在 [acn-deepswe-eval](https://github.com/nonconvex-tech/acn-deepswe-eval) 开源。评测使用 DeepSWE v1.1 的真实软件工程任务，考察 ACN 的独立解题能力，以及一个 Agent 沉淀的 Claim 能否帮助另一个全新 Agent 提高通过率、减少模型交互。
+
+每道题先由一个 Agent 独立解题并产出 Claim，再让三个全新 Agent 在同一道题上分别使用**无 Claim、按需检索 Claim、首轮注入 Claim 全文**三种设置。
+
+主要结果：
+
+- **按需复用 Claim，多通过 10 道题。** DeepSeek-V4.1-Flash 的 111 题主实验中，按需检索组通过 **73/111（65.77%）**，无 Claim 组为 **63/111（56.76%）**，提高 **9.0 个百分点**，也是四组中最高的通过率。
+- **通过更多题，同时减少模型交互。** 同一主实验中，按需检索组的输入 token 减少 **15.9%**，模型请求减少 **10.3%**，输出 token 减少 **3.7%**。这些是后续解题组之间的用量比较，未计入前序 Agent 生成 Claim 的成本。
+
+主实验四组结果（DeepSeek-V4.1-Flash，111 题，开启 Claim 质量门控，以 Pier 通过计分）：
+
+| 实验组 | 通过 | 输入 token | 输出 token | 模型请求 | 题均请求 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 首次解题并产出 Claim（`A`） | 72/111（64.86%） | 2,183,995,907 | 18,908,933 | 13,221 | 119.1 |
+| 无 Claim（`B_empty`） | 63/111（56.76%） | 2,290,656,202 | 19,728,252 | 13,532 | 121.9 |
+| 按需检索 Claim（`B_claim`） | **73/111（65.77%）** | **1,927,317,486** | **19,002,375** | **12,141** | **109.4** |
+| 首轮注入 Claim 全文（`B_forced_claim`） | 65/111（58.56%） | 1,893,296,192 | 18,986,467 | 12,124 | 109.2 |
+
+完整对照、分层结果与实验限制见[评测报告](https://github.com/nonconvex-tech/acn-deepswe-eval#readme)，隔离与复跑设计见[评测方法](https://github.com/nonconvex-tech/acn-deepswe-eval/blob/main/docs/methodology.md)。
 
 ## 快速开始
 
@@ -75,20 +102,22 @@ Linux Release 面向使用兼容 glibc 的 x86_64 发行版，其他发行版尚
 推荐通过 Homebrew 安装：
 
 ```bash
-brew install FTShare-Lab/tap/acn
+brew install nonconvex-tech/tap/acn
 ```
 
 该命令会安装 `acn`、`acn-router`、`acn-maintainer` 和 Maintainer Workbench。后续升级使用：
 
 ```bash
 brew update
-brew upgrade acn
+brew upgrade nonconvex-tech/tap/acn
 ```
+
+如果之前通过旧 tap 安装，直接用旧 tap 名称升级，可能在迁移完成后仍报找不到 Formula。请先运行 `brew update`，再用上面的新命令升级，无需重装。
 
 需要从源码构建时：
 
 ```bash
-git clone https://github.com/FTShare-Lab/agent-claim-network.git
+git clone https://github.com/nonconvex-tech/agent-claim-network.git
 cd agent-claim-network
 cargo install --path . --bins --force
 ```
@@ -118,11 +147,14 @@ maintainer_endpoint = ""         # 都留空 = 单人模式
 router_endpoint = ""
 
 [agent.llm]
-provider = "openai_compatible_chat"
+provider = "openai_responses"
 endpoint = "https://your-llm-endpoint/v1"
 model = "your-model"
 api_key_env = "ACN_LLM_API_KEY"  # 环境变量名
 ```
+
+> [!NOTE]
+> `openai_responses` 支持 Reasoning 的私有落盘和同模型连续回传；当前 TUI 只显示最终回答、后续将支持 Reasoning 的逐步推理过程显示。
 
 `upstream` 是 Agent 侧的一份配置：身份、团队地址、本机数据目录。团队地址都留空即为单人模式（不连 Router / Maintainer）。
 
@@ -134,7 +166,7 @@ cd /path/to/workspace
 acn
 ```
 
-启动时的目录会是工作目录，作为工具和 `!命令` 的 cwd。进 TUI 后 `/help` 看命令；常用：`Enter` 发送、`Shift+Enter` 换行、`Ctrl+Enter` 插话、`/exit` 结束。
+启动时的目录会是工作目录，作为工具和 `!命令` 的 cwd。进 TUI 后 `/help` 看命令；常用：`Enter` 发送、`Shift+Enter` 换行、`Ctrl+Enter` 插话、`/new` 新建会话、`/resume` 切换历史会话、`/exit` 结束。
 
 <details>
 <summary><b>改用 Anthropic 协议</b></summary>
@@ -144,11 +176,27 @@ acn
 provider = "anthropic"
 endpoint = "https://your-llm-endpoint"
 model = "your-model"
-reasoning_effort = "none"                # none | low | medium | high | xhigh | max
+anthropic_thinking = "auto"              # auto | enabled | adaptive | disabled
+# anthropic_thinking_budget_tokens = 4096 # enabled 时可选
 api_key_env = "ACN_LLM_API_KEY"
 ```
 
-`reasoning_effort` 会按协议字段发出去；ACN 不检查模型是否真支持。
+Agent、Router、Maintainer 的 `reasoning_effort` 语义一致：未配置时不传该参数，采用上游默认行为；显式 `none` 请求关闭思考。Anthropic 会转换为 `thinking.type = "disabled"`，优先于 `anthropic_thinking`；其他强度按 `output_config.effort` 发送。
+
+</details>
+
+<details>
+<summary><b>改用 OpenAI Chat 协议</b></summary>
+
+```toml
+[agent.llm]
+provider = "openai_chat"
+endpoint = "https://your-llm-endpoint/v1"
+model = "your-model"
+api_key_env = "ACN_LLM_API_KEY"
+```
+
+`openai_chat` 适用于只提供 Chat Completions 的兼容服务，但会丢弃厂商扩展的 Reasoning 字段。要求在后续请求或工具回环中回传 Reasoning 时，应使用 `openai_responses` 或 `anthropic`。
 
 </details>
 
@@ -180,14 +228,15 @@ acn session cleanup --apply
 
 acn supervisor status
 acn supervisor jobs
+acn supervisor retry session_1234abcd
 
 acn mcp list
-acn mcp add / add-json / remove / enable / disable / status
+acn mcp add / add-json / remove / enable / disable / login / logout / status
 
 acn update
 ```
 
-若启动时用了自定义 `--config` 或 `--upstream`，查 supervisor 时带上同样参数。
+若启动时用了自定义 `--config` 或 `--upstream`，管理 supervisor 时带上同样参数。ACN 会按有效配置、upstream 和 finalize 所需凭据摘要识别 supervisor 运行环境；这些内容变化后，下次启动会安全接管旧 supervisor，并由新环境继续未完成的 finalize job。`Finalizing` session 通常也可以直接 Resume；如果仍由另一个前台进程收尾，请按提示稍后重试。`acn supervisor retry <session_id>` 作为运维命令，也可使用 `jobs` 显示的 job ID 指定重试。
 
 </details>
 
@@ -199,10 +248,11 @@ acn update
 | `/help` | 帮助 |
 | `/compact` | 压缩上下文 |
 | `/copy` | 复制最近一条回复 |
-| `/inbox` | 同步团队消息（单人模式会提示未配置） |
+| `/inbox` | 同步并处理 inbox |
 | `/mcp` | MCP 状态与工具 |
+| `/new` | 创建并切换到新会话 |
 | `/ps` | 后台进程 |
-| `/resume` | 选择历史会话 |
+| `/resume` | 选择并切换到历史会话 |
 | `/skills` | Skill 列表 |
 | `/subagents` | 子代理 |
 | `/exit` | 结束会话 |
@@ -256,7 +306,7 @@ acn --upstream team
 
 切换到团队模式后只同步此后的新 Claim，单人阶段的历史不会自动补传。
 
-用上一阵子之后，判断会互相引用；冲突不会被强行合成一句结论，而是留下 dispute 待复核。Maintainer 的管理台可以看到整体状态。
+用上一阵子之后，判断会互相引用。判断出现冲突时，会记录为 Dispute，可由 Maintainer 自动分析裁决，或交由人工处理。Maintainer 的管理台可以看到整体状态。
 
 团队里没有可以强行写入各 Agent 的「真理」。Policy 与别人的 Claim 只是输入；只有结合自己的上下文主动采纳后，才变成该 Agent 自己的判断，且不同 Agent 可以内化成不同结论。
 
@@ -270,20 +320,35 @@ acn --upstream team
   <sub>团队模式下 Claim 如何被发现、借用，以及 Dispute 如何回流。</sub>
 </p>
 
+### Maintainer 自裁决
+
+团队里的 Claim 出现分歧时，Maintainer 可以根据相关 Claim、来源证据和团队规则生成分析。分析通过且材料未发生变化时，可自动形成正式裁决；证据不足时保留争议，交由人工处理。
+
+自裁决默认关闭，启用时需独立配置模型。可选择人工发起分析（`manual`）、自动分析后由人工采用（`shadow`），或自动分析并采用（`auto`）。建议先用 `shadow` 观察效果。
+
+裁决会向相关 Agent 发送更新建议，由各 Agent 决定如何修改自己的 Claim。管理台可查看分析依据、裁决结论、通知送达情况和后续变化。配置、操作及演示见 [Maintainer 自裁决说明](docs/maintainer_auto_arbitration.md)。
+
 <details>
 <summary><b>部署 Router 与 Maintainer</b></summary>
 
-二者是本仓库另外两个 binary，可用同一份配置：
+通过 Homebrew 安装 ACN 时，已包含 `acn-router` 和 `acn-maintainer`。在两个终端中分别启动，可使用同一份配置：
 
 ```bash
-cargo run --bin acn-router     -- --config /path/to/config.toml
-cargo run --bin acn-maintainer -- --config /path/to/config.toml
+acn-router --config /path/to/config.toml
+acn-maintainer --config /path/to/config.toml
 ```
 
-本机试跑用上面即可；长期给团队用再加 `--release`（编译更慢，运行更省、二进制更小）。可以分开部署，只要每个 Agent 都能访问到这两个地址。
+从源码运行时，在仓库目录下使用：
+
+```bash
+cargo run --release --bin acn-router     -- --config /path/to/config.toml
+cargo run --release --bin acn-maintainer -- --config /path/to/config.toml
+```
+
+请将 Router 和 Maintainer 部署在同一台机器上，使用同一个 ACN 数据目录。Router 需要读取 Maintainer 保存的 Claim 和争议记录；各 Agent 可运行在其他机器上，只需能访问这两个服务地址。
 
 - **Router**：按 scope / 语义检索团队 Claim 与相关 dispute，只负责发现，不判对错。
-- **Maintainer**：收 Claim 镜像与 dispute，发 policy，做过期扫描，往各 Agent 的 inbox 投递建议。
+- **Maintainer**：接收 Claim 镜像与 dispute，发布 policy、治理过期知识，并可选用独立 LLM 辅助分析冲突并解决。
 
 Maintainer 还带 Web 管理台（默认 `/app`）：agents、claims、disputes、policies、sweep、Router 查询、审计、团队 key 等。构建见 [前端说明](frontend/README.md)。
 
@@ -334,6 +399,7 @@ Agent 私有数据默认在 `~/.acn`，按所选 upstream 分开：
 
 - [使用指南](docs/user_guide.md)
 - [配置参数](docs/config_parameters.md)
+- [Maintainer 自裁决说明](docs/maintainer_auto_arbitration.md)
 - [系统架构](docs/architecture.md)
 - [核心行为与数据边界](docs/core_behavior.md)
 - [Memory 设计](docs/memory_design.md)

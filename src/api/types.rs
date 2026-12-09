@@ -16,20 +16,23 @@
 //! 校验格式，给出更精准的错误上下文（哪条 claim 哪个字段挂了）。
 //!
 //! ## InboxMessage 直接复用领域实体
-//! `InternalizeRequest` 把 `InboxMessage` 整条塞进去而不是 PolicySummary，
-//! 因为 inbox 消息本身就是给 agent 的下行消息——LLM 看到的形态与 agent
-//! 实际收到的形态保持一致即可。
+//! inbox 内化请求把完整 `InboxMessage` 交给 Agent 自己的模型，而不是改成
+//! PolicySummary。连续 ClaimAttributeUpdate 在入模边界批量提供；普通建议只提供
+//! conclusion，带 Resolution 的建议再补充结构化裁决、Dispute 与 direct Claim 快照。
 
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::{error::Error, fmt};
 
 use chrono::{DateTime, Utc};
+use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::ContextUsageSnapshot;
-use crate::claim::{AgentId, Claim, ClaimId, Confidence, DisputeId, InboxMessage, SessionId};
+use crate::claim::{
+    AgentId, Claim, ClaimId, Confidence, Dispute, DisputeResolution, InboxMessage, SessionId,
+};
 use crate::skill::SkillInstructions;
 use crate::tool::diff::FileChange;
 
@@ -252,10 +255,13 @@ pub enum SessionTurnEvent {
     },
     CompactionCompleted {
         compacted_until: usize,
-        recapped_until: usize,
-        new_claim_ids: Vec<ClaimId>,
-        updated_claim_ids: Vec<ClaimId>,
-        new_dispute_ids: Vec<DisputeId>,
+    },
+    RecapRequested {
+        session_id: SessionId,
+        recap_end_index: usize,
+    },
+    CompactionSkipped {
+        warning: String,
     },
     CompactionFailed {
         error: String,
@@ -263,6 +269,13 @@ pub enum SessionTurnEvent {
     AssistantTextDelta {
         text: String,
     },
+    /// 当前物理响应已经通过协议校验；后续 attempt 失败时只丢弃此边界后的临时输出。
+    AssistantOutputAccepted,
+    /// 已显示的流式片段必须在 non-streaming fallback 前持久化，但原物理响应仍未确认。
+    AssistantOutputPreservedForFallback,
+    /// 当前 provider attempt 已显示的未完成 assistant 文本不会进入 canonical，
+    /// 消费方必须在恢复重试前移除该临时输出。
+    AssistantOutputDiscarded,
     AssistantMessageCompleted {
         text: String,
     },
@@ -315,11 +328,63 @@ pub enum SessionTurnEvent {
     },
 }
 
-/// Anthropic Messages API 对齐的 session message。
+/// provider 私有、只用于同协议历史重放的完整状态。
+///
+/// 该状态不参与 transcript、Memory 或跨协议语义投影；未知 item 字段通过
+/// `serde_json::Value` 原样保存，避免协议适配层丢失 reasoning 等连续性信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "protocol", rename_all = "snake_case")]
+pub enum ProviderReplayState {
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses {
+        /// 当前分支早期落盘未携带 model；缺失时按未绑定旧 replay 处理。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        items: Vec<Value>,
+    },
+    #[serde(rename = "openai_chat_completions")]
+    OpenAiChatCompletions {
+        model: String,
+        /// max-token continuation 期间实际进入后续请求的 Chat message 序列。
+        messages: Vec<Value>,
+    },
+    #[serde(rename = "anthropic_messages")]
+    AnthropicMessages {
+        model: String,
+        /// 完整、按顺序保存的 provider-private Messages API message。
+        messages: Vec<Value>,
+    },
+}
+
+impl ProviderReplayState {
+    pub fn matches_identity(&self, identity: &super::ProviderReplayIdentity) -> bool {
+        match self {
+            Self::OpenAiResponses {
+                model: Some(model), ..
+            } => {
+                identity.protocol == super::ProviderReplayProtocol::OpenAiResponses
+                    && model == &identity.model
+            }
+            Self::OpenAiChatCompletions { model, .. } => {
+                identity.protocol == super::ProviderReplayProtocol::OpenAiChatCompletions
+                    && model == &identity.model
+            }
+            Self::AnthropicMessages { model, .. } => {
+                identity.protocol == super::ProviderReplayProtocol::AnthropicMessages
+                    && model == &identity.model
+            }
+            Self::OpenAiResponses { model: None, .. } => false,
+        }
+    }
+}
+
+/// provider-neutral session message。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTurnMessage {
     pub role: String,
     pub content: Vec<SessionTurnContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_replay: Option<ProviderReplayState>,
 }
 
 impl SessionTurnMessage {
@@ -327,6 +392,7 @@ impl SessionTurnMessage {
         Self {
             role: "user".into(),
             content: vec![SessionTurnContentBlock::text(text)],
+            provider_replay: None,
         }
     }
 
@@ -334,6 +400,7 @@ impl SessionTurnMessage {
         Self {
             role: "user".into(),
             content,
+            provider_replay: None,
         }
     }
 
@@ -341,8 +408,80 @@ impl SessionTurnMessage {
         Self {
             role: "assistant".into(),
             content: vec![SessionTurnContentBlock::text(text)],
+            provider_replay: None,
         }
     }
+
+    /// 构造一条可持久化、provider 可见但不属于真实用户输入的上下文快照。
+    pub fn model_context(source: ModelContextSource, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let fingerprint = model_context_fingerprint(source, &text);
+        Self {
+            role: "user".into(),
+            content: vec![SessionTurnContentBlock::ModelContext {
+                source,
+                fingerprint,
+                text,
+            }],
+            provider_replay: None,
+        }
+    }
+
+    pub fn model_context_snapshot(&self) -> Option<(&ModelContextSource, &str, &str)> {
+        if self.role != "user" || self.content.len() != 1 {
+            return None;
+        }
+        match &self.content[0] {
+            SessionTurnContentBlock::ModelContext {
+                source,
+                fingerprint,
+                text,
+            } => Some((source, fingerprint, text)),
+            _ => None,
+        }
+    }
+
+    pub fn with_provider_replay(mut self, provider_replay: ProviderReplayState) -> Self {
+        self.provider_replay = Some(provider_replay);
+        self
+    }
+
+    pub fn without_provider_replay(mut self) -> Self {
+        self.provider_replay = None;
+        self
+    }
+}
+
+/// 模型可见、但不属于真实用户输入的动态上下文来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelContextSource {
+    Runtime,
+    BackgroundProcess,
+    Delegation,
+    RequestSizeRecovery,
+}
+
+impl ModelContextSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime",
+            Self::BackgroundProcess => "background_process",
+            Self::Delegation => "delegation",
+            Self::RequestSizeRecovery => "request_size_recovery",
+        }
+    }
+}
+
+fn model_context_fingerprint(source: ModelContextSource, text: &str) -> String {
+    let mut input = Vec::with_capacity(source.as_str().len().saturating_add(text.len() + 1));
+    input.extend_from_slice(source.as_str().as_bytes());
+    input.push(0);
+    input.extend_from_slice(text.as_bytes());
+    format!(
+        "sha256-v1:{}",
+        hex::encode(digest(&SHA256, &input).as_ref())
+    )
 }
 
 /// Provider-neutral session content block。
@@ -350,6 +489,13 @@ impl SessionTurnMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionTurnContentBlock {
     Text {
+        text: String,
+    },
+    /// 动态运行态的完整有界快照。adapter 只把 `text` 映射到 provider；其余字段用于
+    /// 稳定去重、持久化恢复和真实用户 turn 过滤。
+    ModelContext {
+        source: ModelContextSource,
+        fingerprint: String,
         text: String,
     },
     /// 用户显式调用的 Skill 正文快照，不同于用户自由文本。
@@ -371,6 +517,14 @@ pub enum SessionTurnContentBlock {
         id: String,
         name: String,
         input: Value,
+    },
+    /// Provider 已给出可配对的工具调用，但 arguments 无法安全解析为 JSON object。
+    ///
+    /// 保留调用身份以生成对应的失败 tool_result；任何工具循环都不得实际派发此调用。
+    InvalidToolUse {
+        id: String,
+        name: String,
+        error: String,
     },
     ToolResult {
         tool_use_id: String,
@@ -415,15 +569,42 @@ impl SessionTurnContentBlock {
     }
 }
 
-/// `internalize_inbox` 的请求：把同类型 inbox 消息和 agent 自己的本地 claim
+/// 批量 PolicyUpdate 内化请求：把同类型 inbox 消息和 agent 自己的本地 claim
 /// 一并喂给 LLM，由 LLM 决定要不要新增 / 更新 claim、是否产生 dispute。
-///
-/// runner 只把 `PolicyUpdate` 或 `ClaimAttributeUpdate` 塞进来。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InternalizeRequest {
     pub agent_id: AgentId,
     #[serde(default)]
     pub inbox_messages: Vec<InboxMessage>,
+    #[serde(default)]
+    pub local_claims: Vec<Claim>,
+}
+
+/// 单条 ClaimAttributeUpdate 的规范化上下文。
+///
+/// `conclusion` 对所有 CAU 都存在：普通 CAU 取自 `policy.statement`，结构化裁决
+/// 取自 Resolution。其余裁决与 Dispute 字段按消息实际携带的上下文增量提供。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimAttributeUpdateInternalizeItem {
+    pub claim_attribute_update: InboxMessage,
+    pub conclusion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<DisputeResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute: Option<Dispute>,
+    #[serde(default)]
+    pub direct_claims: Vec<Claim>,
+}
+
+/// 连续 ClaimAttributeUpdate 的批量内化输入。
+///
+/// `claim_attribute_updates` 保持 inbox 顺序；本地 Claim 只发送一次，由模型综合
+/// 本批建议后返回一份最终知识变更。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimAttributeUpdateInternalizeRequest {
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub claim_attribute_updates: Vec<ClaimAttributeUpdateInternalizeItem>,
     #[serde(default)]
     pub local_claims: Vec<Claim>,
 }

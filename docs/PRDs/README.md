@@ -4,9 +4,14 @@
 
 ## Session 与恢复
 
+- [OpenAI Responses API 支持](PRD_openai_responses.md)
+- [Inbox 失败降级与 Session 启动恢复](PRD_inbox_failure_and_startup_recovery.md)
+- [Prompt Cache 前缀稳定性修复](PRD_fix_cache_hit.md)
 - [Provider Request 前统一压缩](PRD_compact_in_turn.md)
 - [Turn Journal 与 Mid-Turn 恢复](PRD_turn2message.md)
+- [异常退出 Session 恢复](PRD_interrupted_session_resume.md)
 - [流式失败回退非流式重试](PRD_retry_non_streaming.md)
+- [Provider 确定性拒绝恢复](PRD_provider_rejection_recovery.md)
 - [Finalize Supervisor](PRD_finalize_supervisor.md)
 - [Session Auto Cleanup](PRD_auto_cleanup.md)
 
@@ -19,6 +24,8 @@
 
 ## Tool 与后台执行
 
+- [Claim Harness：发现、核对与修订](PRD_claim_harness.md)
+- [Claim Harness：执行反馈与压缩后的文件工作集](PRD_claim_harness_execution_feedback.md)
 - [并发工具调用](PRD_parallel_tools.md)
 - [`code_run` 后台长命令与受管终端](PRD_background_shell.md)
 - [Session Search](PRD_session_search.md)
@@ -38,3 +45,4 @@
 
 - [Upstream 鉴权与目录隔离](PRD_team_auth_design.md)
 - [Inbox Delivery](PRD_inbox_delivery_refactor.md)
+- [Maintainer Dispute 自动裁决](PRD_maintainer_dispute_auto_arbitration.md)

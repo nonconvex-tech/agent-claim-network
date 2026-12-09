@@ -4,6 +4,7 @@ import {
   BadgeAlert,
   FileClock,
   Files,
+  GitFork,
   LayoutDashboard,
   Network,
   Settings,
@@ -34,8 +35,9 @@ export const navSections: NavSection[] = [
         href: '/',
         icon: LayoutDashboard,
       },
-      { label: 'Claims', description: 'Claim corpus', href: '/claims', icon: Files },
       { label: 'Agents', description: 'Agent inventory', href: '/agents', icon: Users },
+      { label: 'Claims', description: 'Claim corpus', href: '/claims', icon: Files },
+      { label: 'Claim Flow', description: 'Knowledge sources and impact', href: '/knowledge-tree', icon: GitFork },
     ],
   },
   {

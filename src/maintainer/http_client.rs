@@ -42,7 +42,7 @@ impl HttpMaintainerClient {
         agent_id: AgentId,
         api_key: Option<String>,
     ) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder_for_endpoint(&endpoint)
             .timeout(Duration::from_secs(cfg.timeout_secs))
             .build()?;
         let auth = ClientAuth {
@@ -343,6 +343,7 @@ mod tests {
         assert!(is_retryable_http_status(StatusCode::TOO_MANY_REQUESTS));
         assert!(is_retryable_http_status(StatusCode::INTERNAL_SERVER_ERROR));
         assert!(!is_retryable_http_status(StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_http_status(StatusCode::CONFLICT));
         assert!(!is_retryable_http_status(StatusCode::NOT_FOUND));
     }
 

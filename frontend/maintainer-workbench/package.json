@@ -15,12 +15,14 @@
     "postbuild:pages": "bash scripts/sync-pages.sh",
     "lint": "eslint .",
     "preview": "vite preview",
+    "preview:knowledge": "npm run build && node scripts/knowledge-preview.mjs",
     "test": "vitest run"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.15",
     "@tanstack/react-query": "^5.100.10",
     "clsx": "^2.1.1",
+    "elkjs": "^0.12.0",
     "lucide-react": "^1.16.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
@@ -45,7 +47,7 @@
     "tailwindcss": "^4.3.0",
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.59.2",
-    "vite": "^8.0.12",
-    "vitest": "^3.2.4"
+    "vite": "^8.3.5",
+    "vitest": "^5.0.5"
   }
 }

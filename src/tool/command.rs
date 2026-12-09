@@ -4,6 +4,8 @@
 
 use super::*;
 
+const INITIAL_YIELD_SETTLE_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy)]
 struct ProcessExecutionDelivery {
     track: bool,
@@ -11,7 +13,59 @@ struct ProcessExecutionDelivery {
     termination_requested: bool,
 }
 
+struct ProcessOutputPreview {
+    text: String,
+    truncated: bool,
+    tail: Option<(String, u64)>,
+}
+
+fn process_output_preview(
+    snapshot: &process::ProcessOutput,
+    max_chars: usize,
+    terminal: bool,
+) -> ProcessOutputPreview {
+    let text = String::from_utf8_lossy(&snapshot.bytes);
+    let tail_chars = max_chars / 4;
+    if terminal
+        && snapshot.page_contiguous
+        && !snapshot.truncated
+        && !snapshot.has_more_retained
+        && tail_chars > 0
+        && text.chars().count() > max_chars
+    {
+        let (tail_offset, tail_start_cursor) = text.char_indices().rev().take(tail_chars).fold(
+            (text.len(), snapshot.cursor.0),
+            |(_, cursor), (offset, _)| (offset, cursor - 1),
+        );
+        // 预览不推进交付游标；未展示的中段仍必须通过正常分页确认。
+        ProcessOutputPreview {
+            text: text.chars().take(max_chars - tail_chars).collect(),
+            truncated: true,
+            tail: Some((text[tail_offset..].to_string(), tail_start_cursor)),
+        }
+    } else {
+        let (text, truncated) = truncate_chars(&text, max_chars);
+        ProcessOutputPreview {
+            text,
+            truncated,
+            tail: None,
+        }
+    }
+}
+
 impl ToolRegistry {
+    pub(crate) fn empty_background_process_projection() -> String {
+        concat!(
+            "<background_processes>\n",
+            "Authoritative runtime state, not a user request. process_id is not an OS PID.\n",
+            "Processes:\n",
+            "- none\n",
+            "Use process_list for full live-process details and write_stdin with empty chars to read final output.\n",
+            "</background_processes>"
+        )
+        .to_string()
+    }
+
     pub(crate) async fn process_snapshots_for_root_session(
         &self,
         session_id: &SessionId,
@@ -53,14 +107,24 @@ impl ToolRegistry {
         snapshots
     }
 
-    /// 供 SessionEngine/TUI 独立消费的后台完成事件；它不属于原始 tool call 的回包。
-    pub(crate) async fn take_process_completions_for_root_session(
+    /// 供 SessionEngine/TUI durable 消费的后台完成事件；成功写 journal 后再 ack。
+    pub(crate) async fn pending_process_completions_for_root_session(
         &self,
         session_id: &SessionId,
     ) -> Vec<ProcessCompletion> {
         self.process_manager
-            .take_completions_for_root(session_id.as_str())
+            .pending_completions_for_root(session_id.as_str())
             .await
+    }
+
+    pub(crate) async fn acknowledge_process_completion_for_root_session(
+        &self,
+        session_id: &SessionId,
+        instance_id: u64,
+    ) {
+        self.process_manager
+            .acknowledge_completion_for_root(session_id.as_str(), instance_id)
+            .await;
     }
 
     /// 供 SessionEngine 消费的后台 terminal 生命周期事件。它们仅用于 runtime / TUI
@@ -81,11 +145,34 @@ impl ToolRegistry {
         session_id: &SessionId,
         subagent_id: Option<&str>,
     ) -> (Option<String>, Vec<ProcessCompletionDeliveryReceipt>) {
+        self.begin_background_process_projection_delivery_for_owner_with_persisted(
+            session_id,
+            subagent_id,
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn begin_background_process_projection_delivery_for_owner_with_persisted(
+        &self,
+        session_id: &SessionId,
+        subagent_id: Option<&str>,
+        persisted_completions: Vec<ProcessCompletion>,
+    ) -> (Option<String>, Vec<ProcessCompletionDeliveryReceipt>) {
         let owner = self.process_owner_for_session(session_id, subagent_id);
-        let (delivery_ids, completion_notifications) = self
+        let (delivery_ids, mut completion_notifications) = self
             .process_manager
             .begin_completion_notification_delivery_snapshot(&owner)
             .await;
+        completion_notifications.extend(persisted_completions);
+        completion_notifications.sort_by(|left, right| {
+            left.process_id
+                .cmp(&right.process_id)
+                .then_with(|| left.instance_id.cmp(&right.instance_id))
+        });
+        completion_notifications.dedup_by(|left, right| {
+            left.process_id == right.process_id && left.instance_id == right.instance_id
+        });
         let projection = self
             .background_process_projection_for_owner_with_notifications(
                 &owner,
@@ -95,153 +182,136 @@ impl ToolRegistry {
         (projection, delivery_ids)
     }
 
+    /// Main session 先冻结本 request 可见的 completion，再由 SessionEngine 将同一批次
+    /// 写入 turn journal。冻结后到 projection 之间新完成的进程留到下一次 request。
+    pub(crate) async fn begin_background_completion_delivery_for_owner(
+        &self,
+        session_id: &SessionId,
+        subagent_id: Option<&str>,
+    ) -> (
+        Vec<ProcessCompletionDeliveryReceipt>,
+        Vec<ProcessCompletion>,
+    ) {
+        let owner = self.process_owner_for_session(session_id, subagent_id);
+        self.process_manager
+            .begin_completion_notification_delivery_snapshot(&owner)
+            .await
+    }
+
+    pub(crate) async fn background_process_projection_for_owner_with_journaled_terminals(
+        &self,
+        session_id: &SessionId,
+        subagent_id: Option<&str>,
+        completion_notifications: Vec<ProcessCompletion>,
+        journaled_terminal_instances: &BTreeSet<(String, u64)>,
+    ) -> Option<String> {
+        let owner = self.process_owner_for_session(session_id, subagent_id);
+        self.background_process_projection_for_owner_with_notifications_inner(
+            &owner,
+            completion_notifications,
+            Some(journaled_terminal_instances),
+        )
+        .await
+    }
+
     pub(super) async fn background_process_projection_for_owner_with_notifications(
         &self,
         owner: &ProcessOwner,
         completion_notifications: Vec<ProcessCompletion>,
     ) -> Option<String> {
+        self.background_process_projection_for_owner_with_notifications_inner(
+            owner,
+            completion_notifications,
+            None,
+        )
+        .await
+    }
+
+    async fn background_process_projection_for_owner_with_notifications_inner(
+        &self,
+        owner: &ProcessOwner,
+        completion_notifications: Vec<ProcessCompletion>,
+        journaled_terminal_instances: Option<&BTreeSet<(String, u64)>>,
+    ) -> Option<String> {
         let entries = self.process_manager.retained_for_owner(owner).await;
         if entries.is_empty() && completion_notifications.is_empty() {
             return None;
         }
-        let mut live = Vec::new();
-        let mut terminal = Vec::new();
+        let mut rows = Vec::new();
         for entry in entries {
             let state = entry.state().await;
-            let started_at = entry
-                .started_at
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default();
-            let live_elapsed_minutes = entry
-                .started_at
-                .elapsed()
-                .map(|duration| duration.as_secs() / 60)
-                .unwrap_or_default();
-            let command = truncate_chars(&entry.command, 400).0;
-            let cwd = truncate_chars(&entry.cwd, 200).0;
-            if state.is_live() {
-                live.push((
-                    state,
-                    started_at,
-                    entry.id.as_str().to_string(),
-                    entry.tty,
-                    live_elapsed_minutes,
-                    command,
-                    cwd,
-                ));
-            } else {
-                let finished_at = entry
-                    .finished_at()
-                    .await
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(started_at);
-                let elapsed_minutes = entry
-                    .finished_at()
-                    .await
-                    .and_then(|time| time.duration_since(entry.started_at).ok())
-                    .map(|duration| duration.as_secs() / 60)
-                    .unwrap_or_default();
-                let exit = match state {
-                    ProcessState::Finished {
-                        exit_code, signal, ..
-                    }
-                    | ProcessState::Terminated { exit_code, signal } => exit_code
-                        .map(|code| code.to_string())
-                        .or_else(|| signal.map(|signal| format!("SIG{signal}")))
-                        .unwrap_or_else(|| "unknown".into()),
-                    ProcessState::Error => "unknown".into(),
-                    ProcessState::Starting | ProcessState::Running | ProcessState::Terminating => {
-                        "-".into()
-                    }
-                };
-                terminal.push((
-                    finished_at,
-                    entry.id.as_str().to_string(),
-                    entry.instance_id,
-                    state.label().to_string(),
-                    exit,
-                    elapsed_minutes,
-                    command,
-                    entry.final_result_available().await,
-                ));
-            }
-        }
-        let terminal_instances = terminal
-            .iter()
-            .map(|entry| (entry.1.clone(), entry.2))
-            .collect::<BTreeSet<_>>();
-        for completion in completion_notifications {
-            if terminal_instances.contains(&(completion.process_id.clone(), completion.instance_id))
+            if !state.is_live()
+                && journaled_terminal_instances.is_some_and(|instances| {
+                    !instances.contains(&(entry.id.as_str().to_string(), entry.instance_id))
+                })
             {
                 continue;
             }
-            let finished_at = completion
-                .finished_at
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default();
-            terminal.push((
-                finished_at,
-                completion.process_id,
-                completion.instance_id,
-                completion.status,
-                completion
-                    .exit_code
-                    .map(|code| code.to_string())
-                    .or_else(|| completion.signal.map(|signal| format!("SIG{signal}")))
-                    .unwrap_or_else(|| "unknown".into()),
-                completion.elapsed_minutes,
-                "completion notification; entry evicted before final output delivery".into(),
-                false,
+            let final_output_available = !state.is_live();
+            let command = truncate_chars(&entry.command, 400).0;
+            let cwd = truncate_chars(&entry.cwd, 200).0;
+            let (exit_code, signal) = match state {
+                ProcessState::Finished {
+                    exit_code, signal, ..
+                }
+                | ProcessState::Terminated { exit_code, signal } => (exit_code, signal),
+                ProcessState::Starting
+                | ProcessState::Running
+                | ProcessState::Terminating
+                | ProcessState::Error => (None, None),
+            };
+            rows.push((
+                entry.id.as_str().to_string(),
+                entry.instance_id,
+                format!(
+                    "- process_id={} instance_id={} state={} exit_code={} signal={} final_output_available={} tty={} command={:?} cwd={:?}",
+                    entry.id.as_str(),
+                    entry.instance_id,
+                    semantic_process_state_label(state),
+                    exit_code.map_or_else(|| "null".into(), |code| code.to_string()),
+                    signal.map_or_else(|| "null".into(), |value| value.to_string()),
+                    final_output_available,
+                    entry.tty,
+                    command,
+                    cwd,
+                ),
             ));
         }
-        live.sort_by(|left, right| {
-            let rank = |state: ProcessState| match state {
-                ProcessState::Starting | ProcessState::Running => 0_u8,
-                ProcessState::Terminating => 1,
-                ProcessState::Finished { .. }
-                | ProcessState::Terminated { .. }
-                | ProcessState::Error => 2,
-            };
-            rank(left.0)
-                .cmp(&rank(right.0))
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| left.2.cmp(&right.2))
-        });
-        terminal.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        let retained_instances = rows
+            .iter()
+            .map(|entry| (entry.0.clone(), entry.1))
+            .collect::<BTreeSet<_>>();
+        for completion in completion_notifications {
+            if retained_instances.contains(&(completion.process_id.clone(), completion.instance_id))
+            {
+                continue;
+            }
+            rows.push((
+                completion.process_id.clone(),
+                completion.instance_id,
+                format!(
+                    "- process_id={} instance_id={} state={} exit_code={} signal={} final_output_available=false",
+                    completion.process_id,
+                    completion.instance_id,
+                    completion.status,
+                    completion
+                        .exit_code
+                        .map_or_else(|| "null".into(), |code| code.to_string()),
+                    completion
+                        .signal
+                        .map_or_else(|| "null".into(), |value| value.to_string()),
+                ),
+            ));
+        }
+        rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
         let mut projection = String::from(
             "<background_processes>\nAuthoritative runtime state, not a user request. process_id is not an OS PID.\n",
         );
-        if !live.is_empty() {
-            projection.push_str("Live processes:\n");
-            for (state, started_at, process_id, tty, elapsed_minutes, command, cwd) in live {
-                projection.push_str(&format!(
-                    "- process_id={process_id} state={} tty={tty} started_at={started_at} elapsed={}m command={command:?} cwd={cwd:?}\n",
-                    state.label(), elapsed_minutes
-                ));
-            }
-        }
-        if !terminal.is_empty() {
-            projection.push_str("Recently completed:\n");
-            for (
-                finished_at,
-                process_id,
-                _instance_id,
-                state,
-                exit,
-                elapsed_minutes,
-                command,
-                final_available,
-            ) in terminal
-            {
-                projection.push_str(&format!(
-                    "- process_id={process_id} state={state} exit_code={exit} finished_at={finished_at} elapsed={}m final_output_available={final_available} command={command:?}\n",
-                    elapsed_minutes
-                ));
-            }
+        projection.push_str("Processes:\n");
+        for (_, _, row) in rows {
+            projection.push_str(&row);
+            projection.push('\n');
         }
         projection.push_str(
             "Use process_list for full live-process details and write_stdin with empty chars to read final output.\n</background_processes>",
@@ -346,6 +416,16 @@ impl ToolRegistry {
             .await;
     }
 
+    pub(crate) async fn settle_processes_for_session(
+        &self,
+        session_id: &SessionId,
+        wait: Duration,
+    ) {
+        self.process_manager
+            .settle_root_session(session_id.as_str(), wait)
+            .await;
+    }
+
     /// 当前 ACN runtime 正常退出时收束其注册的所有后台 terminal。
     pub(crate) async fn shutdown_background_processes(&self) {
         self.process_manager.shutdown_all().await;
@@ -378,7 +458,11 @@ impl ToolRegistry {
         let code_type = args.r#type.unwrap_or_else(|| "bash".into());
         let cwd = resolve_tool_path(&self.workspace_root, args.cwd.as_deref().unwrap_or("."));
         let cwd_display = cwd.display().to_string();
-        let (program, command_args) = self.code_run_spec(&code_type, &args.script)?;
+        let (program, command_args) = if self.dream_read_only {
+            self.dream_command_spec(&args.script, &cwd).await?
+        } else {
+            self.code_run_spec(&code_type, &args.script)?
+        };
         let mut environment = Vec::<(String, String)>::new();
         let mut removed_environment = Vec::<String>::new();
         if self.access.delegation_child {
@@ -394,7 +478,8 @@ impl ToolRegistry {
             }
         }
         let owner = self.process_owner(context);
-        let process = if args.tty {
+        let yield_time = self.clamp_yield_time(args.yield_time_ms);
+        let (process, handoff_ready) = if args.tty {
             let pty_program = program.clone();
             let pty_args = command_args.clone();
             let pty_cwd = cwd.clone();
@@ -414,8 +499,8 @@ impl ToolRegistry {
                 )
             })
             .await
-            .map_err(|error| ToolError::InvalidArgs(format!("PTY spawn task failed: {error}")))?
-            .map_err(ToolError::InvalidArgs)?;
+            .map_err(classify_pty_spawn_task_error)?
+            .map_err(classify_pty_spawn_error)?;
             if context
                 .cancellation
                 .as_ref()
@@ -433,6 +518,7 @@ impl ToolRegistry {
                     cwd_display,
                     true,
                     spawned.process_group_id,
+                    context.current_turn_id.clone(),
                     context.tool_use_id.clone(),
                 )
                 .await
@@ -474,15 +560,17 @@ impl ToolRegistry {
                     receiver,
                 },
             );
-            ready.await.map_err(|_| {
-                ToolError::InvalidArgs(
-                    "PTY background process handoff task stopped unexpectedly".into(),
-                )
-            })?;
-            process
+            (process, ready)
         } else {
             let mut cmd = Command::new(&program);
             cmd.args(&command_args).current_dir(&cwd);
+            if self.dream_read_only {
+                // 受限后台读取命令不继承凭据或可注入额外命令的 shell / 搜索配置。
+                cmd.env_clear()
+                    .env("PATH", super::dream_sandbox::COMMAND_PATH)
+                    .env("LANG", "en_US.UTF-8")
+                    .env("HOME", "/nonexistent");
+            }
             if self.access.delegation_child {
                 cmd.env_remove("ACN_DELEGATION_ID");
             }
@@ -498,7 +586,7 @@ impl ToolRegistry {
                 // pipe backend 不提供文本 stdin；立即 EOF 能避免 `cat` 等命令被错误地
                 // 挂成后台常驻任务，Ctrl-C 仍通过受管 PGID 发送。
                 .stdin(Stdio::null());
-            let child = cmd.spawn()?;
+            let child = cmd.spawn().map_err(classify_process_spawn_error)?;
             let process_group_id = child.id().and_then(|pid| i32::try_from(pid).ok());
             let mut spawn_guard = SpawnedProcessKillGuard::new(child, process_group_id);
             if context
@@ -517,6 +605,7 @@ impl ToolRegistry {
                     cwd_display,
                     false,
                     process_group_id,
+                    context.current_turn_id.clone(),
                     context.tool_use_id.clone(),
                 )
                 .await
@@ -546,55 +635,67 @@ impl ToolRegistry {
                 Arc::clone(&self.process_manager),
                 Duration::from_millis(self.limits.background_process_output_drain_grace_ms),
             );
-            ready.await.map_err(|_| {
-                ToolError::InvalidArgs(
-                    "pipe background process handoff task stopped unexpectedly".into(),
-                )
-            })?;
-            process
+            (process, ready)
         };
 
-        let yield_time = self.clamp_yield_time(args.yield_time_ms);
-        let finished = match wait_for_initial_result(
-            &process,
-            yield_time,
-            context.cancellation.as_ref(),
-        )
-        .await
-        {
-            Ok(finished) => finished,
-            Err(ToolError::Interrupted) => {
+        let initial_result = async {
+            handoff_ready.await.map_err(|_| {
+                ToolError::InvalidArgs(
+                    "background process handoff task stopped unexpectedly".into(),
+                )
+            })?;
+            let finished =
+                match wait_for_initial_result(&process, yield_time, context.cancellation.as_ref())
+                    .await
+                {
+                    Ok(finished) => finished,
+                    Err(ToolError::Interrupted) => {
+                        return Err(ToolError::ProcessContinuesInBackground {
+                            process_id: process.id.as_str().to_string(),
+                        });
+                    }
+                    Err(error) => return Err(error),
+                };
+            // initial yield 正常返回与 Esc/Ctrl-C 可以同一时刻 ready。登记后的进程寿命已
+            // 独立于 tool call；取消优先让 turn 收束为 Interrupted，不能再构造 Completed/Running。
+            if context
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
                 return Err(ToolError::ProcessContinuesInBackground {
                     process_id: process.id.as_str().to_string(),
                 });
             }
-            Err(error) => return Err(error),
+            let max_output_chars = self.clamp_output_chars(args.max_output_chars);
+            let execution = self
+                .process_execution(Arc::clone(&process), &code_type, max_output_chars, finished)
+                .await?;
+            if context
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(ToolError::ProcessContinuesInBackground {
+                    process_id: process.id.as_str().to_string(),
+                });
+            }
+            Ok(execution)
         };
-        // initial yield 正常返回与 Esc/Ctrl-C 可以同一时刻 ready。登记后的进程寿命已
-        // 独立于 tool call；取消优先让 turn 收束为 Interrupted，不能再构造 Completed/Running。
-        if context
-            .cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+        match tokio::time::timeout(
+            yield_time.saturating_add(INITIAL_YIELD_SETTLE_GRACE),
+            initial_result,
+        )
+        .await
         {
-            return Err(ToolError::ProcessContinuesInBackground {
-                process_id: process.id.as_str().to_string(),
-            });
+            Ok(result) => result,
+            Err(_) => {
+                terminate_after_initial_yield_timeout(&process).await;
+                Err(ToolError::CodeRunInternalTimeout {
+                    grace_ms: INITIAL_YIELD_SETTLE_GRACE.as_millis(),
+                })
+            }
         }
-        let max_output_chars = self.clamp_output_chars(args.max_output_chars);
-        let execution = self
-            .process_execution(Arc::clone(&process), &code_type, max_output_chars, finished)
-            .await?;
-        if context
-            .cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(ToolError::ProcessContinuesInBackground {
-                process_id: process.id.as_str().to_string(),
-            });
-        }
-        Ok(execution)
     }
 
     pub(super) async fn write_stdin(
@@ -784,7 +885,7 @@ impl ToolRegistry {
         }
     }
 
-    pub(super) fn process_owner_for_session(
+    pub(crate) fn process_owner_for_session(
         &self,
         session_id: &SessionId,
         subagent_id: Option<&str>,
@@ -813,7 +914,11 @@ impl ToolRegistry {
         };
         let owner = self.process_owner(context);
         self.process_manager
-            .live_ids_for_owner_and_tool_use(&owner, tool_use_id)
+            .live_ids_for_owner_and_tool_use(
+                &owner,
+                context.current_turn_id.as_deref(),
+                tool_use_id,
+            )
             .await
     }
 
@@ -919,14 +1024,8 @@ impl ToolRegistry {
                 .await;
             state = process.state().await;
         }
-        let stdout = truncate_chars(
-            &String::from_utf8_lossy(&stdout_snapshot.bytes),
-            max_output_chars,
-        );
-        let stderr = truncate_chars(
-            &String::from_utf8_lossy(&stderr_snapshot.bytes),
-            max_output_chars,
-        );
+        let stdout = process_output_preview(&stdout_snapshot, max_output_chars, !state.is_live());
+        let stderr = process_output_preview(&stderr_snapshot, max_output_chars, !state.is_live());
         let stdin_open = process.stdin_open().await;
         let elapsed_ms = process
             .started_at
@@ -959,32 +1058,32 @@ impl ToolRegistry {
         // 该游标仍通过 provider-success receipt 两阶段提交；provider 失败会回滚，因此
         // 下一轮既不会跳过未见内容，也不会在成功交付后无限重放同一前缀。
         let (stdout_snapshot_start, stderr_snapshot_start) = snapshot_start;
-        let stdout_visible_chars = u64::try_from(stdout.0.chars().count()).unwrap_or(u64::MAX);
-        let stderr_visible_chars = u64::try_from(stderr.0.chars().count()).unwrap_or(u64::MAX);
+        let stdout_visible_chars = u64::try_from(stdout.text.chars().count()).unwrap_or(u64::MAX);
+        let stderr_visible_chars = u64::try_from(stderr.text.chars().count()).unwrap_or(u64::MAX);
         let stdout_page_is_contiguous = stdout_snapshot.page_contiguous;
         let stderr_page_is_contiguous = stderr_snapshot.page_contiguous;
-        let reported_stdout_cursor = if stdout.1 && stdout_page_is_contiguous {
+        let reported_stdout_cursor = if stdout.truncated && stdout_page_is_contiguous {
             OutputCursor(
                 stdout_snapshot_start
                     .0
                     .saturating_add(stdout_visible_chars)
                     .min(stdout_snapshot.cursor.0),
             )
-        } else if stdout.1 {
+        } else if stdout.truncated {
             stdout_snapshot_start
         } else if stdout_cursor_out_of_range {
             OutputCursor(0)
         } else {
             stdout_snapshot.cursor
         };
-        let reported_stderr_cursor = if stderr.1 && stderr_page_is_contiguous {
+        let reported_stderr_cursor = if stderr.truncated && stderr_page_is_contiguous {
             OutputCursor(
                 stderr_snapshot_start
                     .0
                     .saturating_add(stderr_visible_chars)
                     .min(stderr_snapshot.cursor.0),
             )
-        } else if stderr.1 {
+        } else if stderr.truncated {
             stderr_snapshot_start
         } else if stderr_cursor_out_of_range {
             OutputCursor(0)
@@ -998,15 +1097,21 @@ impl ToolRegistry {
             "exit_code": exit_code,
             "signal": signal,
             "success": success,
-            "stdout": stdout.0,
-            "stderr": stderr.0,
+            "stdout": stdout.text,
+            "stderr": stderr.text,
             "stdout_cursor": reported_stdout_cursor.0,
             "stderr_cursor": reported_stderr_cursor.0,
             "chunk_id": format!("{}:{}", process.id.as_str(), elapsed_ms),
             "wall_time_ms": elapsed_ms,
-            "truncated": stdout.1 || stderr.1 || stdout_snapshot.truncated || stderr_snapshot.truncated || explicit_cursor_out_of_range,
+            "truncated": stdout.truncated || stderr.truncated || stdout_snapshot.truncated || stderr_snapshot.truncated || explicit_cursor_out_of_range,
             "omitted_bytes": stdout_snapshot.omitted_bytes.saturating_add(stderr_snapshot.omitted_bytes),
         });
+        for (stream, tail) in [("stdout", stdout.tail), ("stderr", stderr.tail)] {
+            if let Some((text, start_cursor)) = tail {
+                output[format!("{stream}_tail_preview")] = json!(text);
+                output[format!("{stream}_tail_preview_start_cursor")] = json!(start_cursor);
+            }
+        }
         // 终态但截断的初始结果也必须给出 logical id：它不出现在 live-only
         // process_list 中，模型只能用这个 id 通过 write_stdin 取完整结果。
         if running || output["truncated"].as_bool().unwrap_or(true) {
@@ -1028,9 +1133,10 @@ impl ToolRegistry {
         let mut execution = ToolExecution::new(output, outcome);
         // snapshot_since 会把 retained head、不可恢复 gap 与 retained tail 拆成独立连续页；
         // 局部截断只提交当前页已经展示的前缀。非连续页或 future cursor 绝不能提交。
-        let locally_truncated = stdout.1 || stderr.1 || explicit_cursor_out_of_range;
-        let unsafe_local_truncation =
-            (stdout.1 && !stdout_page_is_contiguous) || (stderr.1 && !stderr_page_is_contiguous);
+        let locally_truncated =
+            stdout.truncated || stderr.truncated || explicit_cursor_out_of_range;
+        let unsafe_local_truncation = (stdout.truncated && !stdout_page_is_contiguous)
+            || (stderr.truncated && !stderr_page_is_contiguous);
         // owner 的终态读取必须生成 provider-success receipt，否则模型虽已收到 final result 却永远
         // 无法完成消费。main 对 child 的跨 owner 观察显式关闭该 receipt，不能改动 child delivery。
         if ((delivery.track && implicit_cursor) || (delivery.allow_terminal && !running))
@@ -1101,6 +1207,17 @@ impl ToolRegistry {
             }
         };
         Ok((program.into(), args))
+    }
+}
+
+fn semantic_process_state_label(state: ProcessState) -> &'static str {
+    match state {
+        ProcessState::Starting => "starting",
+        ProcessState::Running => "running",
+        ProcessState::Terminating => "terminating",
+        ProcessState::Finished { .. } => "finished",
+        ProcessState::Terminated { .. } => "terminated",
+        ProcessState::Error => "error",
     }
 }
 
@@ -1197,19 +1314,12 @@ async fn observe_root_exit_without_reap(root_pid: Option<i32>) -> bool {
         );
         return false;
     };
-    match tokio::task::spawn_blocking(move || wait_for_child_exit_without_reap(root_pid)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(error)) => {
-            log::warn!(
-                target: "tool",
-                "failed to observe root child {root_pid} before reap; skipping residual process-group cleanup: {error}"
-            );
-            false
-        }
+    match observe_child_exit_without_reap(root_pid).await {
+        Ok(()) => true,
         Err(error) => {
             log::warn!(
                 target: "tool",
-                "root exit observer worker for child {root_pid} failed; skipping residual process-group cleanup: {error}"
+                "failed to observe root child {root_pid} before reap; skipping residual process-group cleanup: {error}"
             );
             false
         }
@@ -1242,6 +1352,11 @@ fn spawn_pipe_watcher(
         }
         let root_reap_gate = process.acquire_root_reap_gate().await;
         let child_status = child.wait().await;
+        if let Ok(status) = &child_status {
+            process
+                .record_observed_root_exit(status.code(), exit_signal(status), status.success())
+                .await;
+        }
         process.retire_process_group_after_root_reap().await;
         drop(root_reap_gate);
         match child_status {
@@ -1496,6 +1611,17 @@ fn spawn_pty_watcher(
         }
         let root_reap_gate = process.acquire_root_reap_gate().await;
         let waited = tokio::task::spawn_blocking(move || child.wait()).await;
+        if let Ok(Ok(status)) = &waited {
+            let signal = status.signal().and_then(pty_signal_number);
+            let exit_code = if signal.is_some() {
+                None
+            } else {
+                i32::try_from(status.exit_code()).ok()
+            };
+            process
+                .record_observed_root_exit(exit_code, signal, status.success())
+                .await;
+        }
         process.retire_process_group_after_root_reap().await;
         drop(root_reap_gate);
         // root 已终态后主动关 master，确保 reader 不会被逃离 terminal 的后代无限挂住。
@@ -1693,5 +1819,93 @@ async fn wait_for_initial_result(
         }
     } else {
         Ok(process.wait_for_terminal(yield_time).await)
+    }
+}
+
+fn classify_process_spawn_error(error: std::io::Error) -> ToolError {
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EAGAIN) | Some(libc::ENOMEM)
+    ) || matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
+    ) {
+        ToolError::RuntimeResourceExhausted(format!(
+            "code_run 无法创建子进程: {error}；请降低并发或测试 worker 数量后重试"
+        ))
+    } else {
+        ToolError::Io(error)
+    }
+}
+
+fn classify_pty_spawn_error(error: String) -> ToolError {
+    let normalized = error.to_ascii_lowercase();
+    if normalized.contains("resource temporarily unavailable")
+        || normalized.contains("cannot allocate memory")
+        || normalized.contains("os error 11")
+        || normalized.contains("os error 12")
+    {
+        ToolError::RuntimeResourceExhausted(format!(
+            "code_run 无法创建 PTY 子进程: {error}；请降低并发或测试 worker 数量后重试"
+        ))
+    } else {
+        ToolError::InvalidArgs(error)
+    }
+}
+
+fn classify_pty_spawn_task_error(error: tokio::task::JoinError) -> ToolError {
+    if !error.is_panic() {
+        return ToolError::InvalidArgs(format!("PTY spawn task failed: {error}"));
+    }
+    let panic = error.into_panic();
+    let message = panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into());
+    classify_pty_spawn_error(format!("PTY spawn task panicked: {message}"))
+}
+
+async fn terminate_after_initial_yield_timeout(process: &ManagedProcess) {
+    match process.request_terminate(libc::SIGKILL).await {
+        Ok(TerminateRequestResult::Requested | TerminateRequestResult::AlreadyTerminating) => {
+            let _ = process.wait_for_terminal(Duration::from_secs(1)).await;
+        }
+        Ok(TerminateRequestResult::AlreadyExited) => {}
+        Err(error) => {
+            log::warn!(
+                target: "tool",
+                "failed to terminate process {} after initial yield watchdog: {error}",
+                process.id.as_str()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_preview_requires_a_complete_terminal_page() {
+        for (terminal, page_contiguous, truncated, has_more_retained) in [
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let snapshot = process::ProcessOutput {
+                bytes: b"0123456789".to_vec(),
+                cursor: OutputCursor(10),
+                truncated,
+                omitted_bytes: 0,
+                page_contiguous,
+                has_more_retained,
+            };
+            let preview = process_output_preview(&snapshot, 8, terminal);
+            assert_eq!(preview.text, "01234567");
+            assert!(preview.truncated);
+            assert!(preview.tail.is_none());
+        }
     }
 }

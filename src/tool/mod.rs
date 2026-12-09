@@ -4,11 +4,17 @@
 //! `workspace_root` 仅作为相对路径与执行 cwd 的默认基准，并非 sandbox 边界。
 //! Web / note / ask_user 仍保留为独立意图工具。
 
+mod claim;
 mod command;
 mod concurrency;
 mod delegation;
 pub mod diff;
+mod dream_sandbox;
 mod file;
+mod file_text;
+mod knowledge;
+pub(crate) use knowledge::dream_evidence_is_current;
+pub(crate) use knowledge::DreamPlanTools;
 mod mcp;
 pub mod memory;
 mod process;
@@ -18,7 +24,6 @@ mod session;
 mod web;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -35,6 +40,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::AgentRunner;
 use crate::agent::MemoryStore;
 use crate::api::ToolExecutionOutcome;
 use crate::attachment::{AttachmentError, AttachmentKind, AttachmentLimits, FILE_READ_MEDIA_KEY};
@@ -55,6 +61,7 @@ use crate::mcp::client::McpProgressEvent;
 use crate::mcp::connection_manager::{McpConnectionManager, McpToolProgressReporter};
 use crate::mcp::name::is_mcp_visible_tool_name;
 use crate::mcp::redact::redact_mcp_sensitive_text;
+use crate::mcp::tool::McpToolRoute;
 use crate::router::http_client::RouterClientError;
 use crate::router::{AgentQuery, RouterClient};
 use crate::session::{SessionMetadata, SessionPaths, SessionStatus};
@@ -65,18 +72,22 @@ use delegation::{
 };
 use diff::{attach_file_change, compute_file_change, FileChange, FileChangeKind};
 pub(crate) use process::{
-    configure_process_group, reap_direct_child_blocking, spawn_direct_child_reaper,
-    terminate_process_group, wait_for_child_exit_without_reap, BackgroundProcessEvent,
+    configure_process_group, observe_child_exit_without_reap, reap_direct_child_blocking,
+    spawn_direct_child_reaper, terminate_process_group, BackgroundProcessEvent, ProcessCompletion,
     ProcessCompletionDeliveryReceipt, ProcessDeliveryReceipt, ProcessOwner,
 };
 use process::{
-    spawn_pty, ManagedProcess, OutputCursor, ProcessCompletion, ProcessManager, ProcessState,
-    PtyInput, PtySpawned, PtyWatcherParts, TerminateRequestResult,
+    spawn_pty, ManagedProcess, OutputCursor, ProcessManager, ProcessState, PtyInput, PtySpawned,
+    PtyWatcherParts, TerminateRequestResult,
 };
-use read_state::{ReadStateScope, ReadStateStore, ReadStateVerdict};
+use read_state::{
+    ContentRevision, LineRange, ReadAuthority, ReadEvidence, ReadStateScope, ReadStateStore,
+    ReadStateVerdict,
+};
 
 const DEFAULT_LIST_DELEGATIONS_LIMIT: usize = 64;
 const MAX_MCP_DISPATCH_ERROR_CHARS: usize = 16_000;
+const DEFAULT_FILE_READ_LINES: usize = 2_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -90,14 +101,24 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("工具参数非法: {0}")]
     InvalidArgs(String),
+    #[error("知识库暂时忙碌: {0}")]
+    KnowledgeBusy(String),
     #[error("缺少 {env}，无法执行 web_search")]
     MissingWebSearchApiKey { env: String },
     #[error("命令超时: {0}s")]
     CommandTimeout(u64),
+    #[error("runtime_resource_exhausted: {0}")]
+    RuntimeResourceExhausted(String),
+    #[error(
+        "code_run_internal_timeout: initial yield 后 {grace_ms}ms 内未能安全返回工具结果；对应进程组已终止，不存在可继续轮询的后台进程，可降低并发后重试"
+    )]
+    CodeRunInternalTimeout { grace_ms: u128 },
     #[error("memory: {0}")]
     Memory(String),
     #[error("router: {0}")]
     Router(String),
+    #[error("claim: {0}")]
+    Claim(String),
     #[error("attachment: {0}")]
     Attachment(#[from] AttachmentError),
     #[error("subagent: {0}")]
@@ -108,6 +129,17 @@ pub enum ToolError {
     ProcessContinuesInBackground { process_id: String },
     #[error("mcp: {0}")]
     Mcp(String),
+}
+
+impl ToolError {
+    pub(crate) fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::KnowledgeBusy(_) => Some("knowledge_busy"),
+            Self::RuntimeResourceExhausted(_) => Some("runtime_resource_exhausted"),
+            Self::CodeRunInternalTimeout { .. } => Some("code_run_internal_timeout"),
+            _ => None,
+        }
+    }
 }
 
 /// ToolRegistry dispatch 的类型化返回值。
@@ -157,6 +189,7 @@ impl From<ToolDefinition> for crate::api::ToolSpec {
 pub struct ToolLimits {
     file_read_max_chars: usize,
     file_diff_max_changed_lines: usize,
+    file_edit_authority_enabled: bool,
     max_parallel_tool_calls: usize,
     code_run_initial_yield_ms: u64,
     code_run_min_yield_ms: u64,
@@ -184,6 +217,7 @@ impl From<&ToolConfig> for ToolLimits {
         Self {
             file_read_max_chars: cfg.file_read_max_chars,
             file_diff_max_changed_lines: cfg.file_diff_max_changed_lines,
+            file_edit_authority_enabled: cfg.file_edit_authority_enabled,
             max_parallel_tool_calls: cfg.max_parallel_tool_calls,
             code_run_initial_yield_ms: cfg.code_run_initial_yield_ms,
             code_run_min_yield_ms: cfg.code_run_min_yield_ms,
@@ -218,6 +252,9 @@ pub struct ToolDispatchContext {
     pub progress_tx: Option<mpsc::UnboundedSender<ToolProgressUpdate>>,
     /// 仅用于支持当前 turn 可中断的长时间工具调用。
     pub cancellation: Option<CancellationToken>,
+    /// 本次 Provider sampling 实际看到的 MCP 路由。`Some` 表示模型调用必须严格
+    /// 受该快照约束；即使当前 catalog 已出现同名 replacement，也不能改投新 generation。
+    pub(crate) provider_mcp_routes: Option<Arc<BTreeMap<String, McpToolRoute>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +286,7 @@ struct ToolAccessProfile {
     working_note: bool,
     ask_user: bool,
     memory: bool,
+    claim: bool,
     router: bool,
     session_search: bool,
     mcp: bool,
@@ -265,6 +303,7 @@ impl ToolAccessProfile {
             working_note: true,
             ask_user: true,
             memory: true,
+            claim: true,
             router: true,
             session_search: true,
             mcp: true,
@@ -281,6 +320,7 @@ impl ToolAccessProfile {
             working_note: false,
             ask_user: false,
             memory: false,
+            claim: false,
             router: false,
             session_search: false,
             mcp: true,
@@ -297,6 +337,7 @@ impl ToolAccessProfile {
             working_note: false,
             ask_user: false,
             memory: true,
+            claim: false,
             router: false,
             session_search: false,
             mcp: false,
@@ -314,6 +355,10 @@ struct DelegationToolHost {
     executor: Arc<dyn DelegationExecutor>,
     config: DelegationRunnerConfig,
     runners: Arc<StdMutex<BTreeMap<SessionId, DelegationRunner>>>,
+    #[cfg(test)]
+    wait_subagents_snapshot_resolved: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    wait_subagents_blocking: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl DelegationToolHost {
@@ -329,6 +374,10 @@ impl DelegationToolHost {
             executor,
             config,
             runners: Arc::new(StdMutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            wait_subagents_snapshot_resolved: None,
+            #[cfg(test)]
+            wait_subagents_blocking: None,
         }
     }
 
@@ -350,17 +399,39 @@ impl DelegationToolHost {
         runners.insert(session_id.clone(), runner.clone());
         Ok(runner)
     }
+
+    fn release_runner_for(&self, session_id: &SessionId) {
+        let runner = match self.runners.lock() {
+            Ok(mut runners) => runners.remove(session_id),
+            Err(_) => {
+                log::warn!(
+                    target: "tool",
+                    "subagent runner registry lock poisoned while releasing session {session_id}"
+                );
+                None
+            }
+        };
+        // 从 registry 摘除空闲 runner 会释放它持有的 runtime lease；若仍有 detached
+        // task 持有 runner，lease 会跟随 task 活到真正退出，保留原有跨进程保护。
+        drop(runner);
+    }
 }
 
 #[derive(Clone)]
 pub struct ToolRegistry {
+    knowledge: Option<knowledge::KnowledgeAccess>,
+    dream_plan_tools: Option<Arc<dyn DreamPlanTools>>,
+    dream_read_only: bool,
     workspace_root: PathBuf,
     http: reqwest::Client,
+    direct_http: reqwest::Client,
     notes: Arc<Mutex<Vec<String>>>,
     web_search_endpoint: String,
     web_search_api_key_env: String,
     web_search_api_key: Option<String>,
     memory_store: Option<Arc<dyn MemoryStore>>,
+    claim_runner: Option<Arc<AgentRunner>>,
+    memory_enabled: bool,
     router_client: Option<Arc<dyn RouterClient>>,
     session_search: Option<Arc<SessionSearchService>>,
     mcp_manager: Option<Arc<McpConnectionManager>>,
@@ -368,6 +439,8 @@ pub struct ToolRegistry {
     delegation_host: Option<Arc<DelegationToolHost>>,
     delegation_progress: Option<DelegationProgressSink>,
     path_locks: Arc<StdMutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>>,
+    /// 仅协调共享同一 base ACN home 的 ACN 进程；不阻止普通外部编辑器写入。
+    file_write_lock_root: Option<PathBuf>,
     read_state: Arc<ReadStateStore>,
     process_manager: Arc<ProcessManager>,
     /// 一个 registry 及其 delegation clone 都归属于同一个 ACN agent；把这个身份写进
@@ -382,6 +455,21 @@ fn current_year_web_guidance() -> String {
     let year = Local::now().year();
     format!(
         "Current year is {year}. For latest/current/recent web tasks, include the current year when useful and verify source dates."
+    )
+}
+
+fn file_tool_descriptions(authority_enabled: bool) -> (&'static str, &'static str, &'static str) {
+    if authority_enabled {
+        return (
+            "Read a file by relative or absolute path. UTF-8 text results include page metadata with the exact returned line range, total lines, EOF state, next_start, and stop reason. stop_reason=eof means the file ended; count/max_chars may continue at page.next_start when more content is needed; keyword_not_found/start_after_eof should not repeat the same request. If the effective read or keyword window contains a line that cannot be returned completely, file_read fails without granting read or write authority; use code_run to inspect that line instead. Pages of the same file version accumulate: a unique file_patch needs only its covered target/boundary lines, append needs EOF coverage, while overwrite/prepend/replace_all need complete coverage. Follow page.next_start only when the task needs more content; do not read the whole file merely because truncated=true. Images and PDFs are returned as attached media content.",
+            "Replace exact text in an existing UTF-8 file. By default old_content must match exactly once and only the target plus any affected line boundary must have been returned by file_read for the current file version. If multiple matches exist, expand old_content with nearby context until it is unique. replace_all=true intentionally replaces every match and requires complete file coverage. On a read-permission error, follow required_read.",
+            "Create or overwrite/append/prepend a UTF-8 text file. New files need no prior read. Existing-file append needs a current file_read page that reaches the real EOF; overwrite and prepend require complete accumulated coverage. A complete text @file attachment is equivalent to complete coverage. On a read-permission error, follow required_read.",
+        );
+    }
+    (
+        "Read a file by relative or absolute path. UTF-8 text results include page metadata with the exact returned line range, total lines, EOF state, next_start, and stop reason. stop_reason=eof means the file ended; count/max_chars may continue at page.next_start when more content is needed; keyword_not_found/start_after_eof should not repeat the same request. If the effective read or keyword window contains a line that cannot be returned completely, file_read fails; use code_run to inspect that line instead. Follow page.next_start only when the task needs more content; do not read the whole file merely because truncated=true. Images and PDFs are returned as attached media content.",
+        "Replace exact text in an existing UTF-8 file. By default old_content must match exactly once. If multiple matches exist, expand old_content with nearby context until it is unique. replace_all=true intentionally replaces every exact match.",
+        "Create or overwrite/append/prepend a UTF-8 text file.",
     )
 }
 
@@ -414,6 +502,8 @@ struct FileWriteArgs {
 #[serde(deny_unknown_fields)]
 struct CodeRunArgs {
     script: String,
+    #[serde(default, rename = "description")]
+    _description: String,
     r#type: Option<String>,
     cwd: Option<String>,
     #[serde(default)]
@@ -426,6 +516,8 @@ struct CodeRunArgs {
 #[serde(deny_unknown_fields)]
 struct WriteStdinArgs {
     process_id: String,
+    #[serde(default, rename = "description")]
+    _description: String,
     chars: Option<String>,
     #[serde(default)]
     terminate: bool,

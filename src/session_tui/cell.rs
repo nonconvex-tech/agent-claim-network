@@ -52,6 +52,8 @@ pub(super) struct AssistantCell {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ToolCell {
+    /// tool_use_id 只在单 turn 唯一；后台终态回写必须同时匹配此字段。
+    pub(super) turn_id: Option<String>,
     pub(super) id: String,
     pub(super) name: String,
     pub(super) summary: String,
@@ -99,6 +101,8 @@ pub(super) struct ErrorCell {
     pub(super) text: String,
     /// 前一条 User 已单独 flush 且未保留间隔时，是否需要在本错误前补一行。
     pub(super) leading_gap_after_flushed_user: bool,
+    /// 普通错误的续行与 `Error` 后的正文对齐；启动失败恢复文案与 `Error` 标签起始列对齐。
+    pub(super) indent_continuations: bool,
 }
 
 impl HistoryEntry {
@@ -126,7 +130,16 @@ impl HistoryEntry {
                 push_prefixed_plain(&mut lines, "  └ ", "    ", &cell.detail_text());
             }
             HistoryEntry::Status(cell) => push_prefixed_plain(&mut lines, "  ", "  ", &cell.text),
-            HistoryEntry::Error(cell) => lines.push(format!("  Error {}", cell.text)),
+            HistoryEntry::Error(cell) => push_prefixed_plain(
+                &mut lines,
+                "  Error ",
+                if cell.indent_continuations {
+                    "        "
+                } else {
+                    "  "
+                },
+                &cell.text,
+            ),
         }
         lines
     }
@@ -228,14 +241,7 @@ impl HistoryCell for HistoryEntry {
                     );
                 }
             }
-            HistoryEntry::Error(cell) => push_prefixed_render_wrapped(
-                &mut lines,
-                "  Error ",
-                "        ",
-                &cell.text,
-                width,
-                Style::default().fg(Color::Red),
-            ),
+            HistoryEntry::Error(cell) => push_error_render_wrapped(&mut lines, cell, width),
         }
         lines
     }
@@ -243,12 +249,15 @@ impl HistoryCell for HistoryEntry {
 
 const HELP_COMMAND_COL_WIDTH: usize = 12;
 const HELP_ENTRIES: &[(&str, &str)] = &[
+    ("/claim", "browse and revise local claims"),
     ("/compact", "compact session history"),
     ("/copy", "copy the last Assistant response"),
+    ("/dream", "review and consolidate claims in background"),
     ("/exit", "finalize and exit"),
     ("/help", "show this help"),
-    ("/inbox", "sync maintainer messages"),
+    ("/inbox", "sync and process inbox"),
     ("/mcp", "inspect MCP servers and tools"),
+    ("/new", "create and switch to a new session"),
     ("/ps", "inspect and manage background processes"),
     ("/resume", "reopen a previous session"),
     ("/skills", "list available skills"),
@@ -988,6 +997,20 @@ fn push_prefixed_render_wrapped(
     out.extend(hard_wrap_styled_lines(wrapped, usize::from(width.max(1))));
 }
 
+fn push_error_render_wrapped(out: &mut Vec<Line<'static>>, cell: &ErrorCell, width: u16) {
+    let style = Style::default().fg(Color::Red);
+    if cell.indent_continuations {
+        push_prefixed_render_wrapped(out, "  Error ", "        ", &cell.text, width, style);
+        return;
+    }
+
+    let (summary, details) = cell.text.split_once('\n').unwrap_or((&cell.text, ""));
+    push_prefixed_render_wrapped(out, "  Error ", "  ", summary, width, style);
+    if !details.is_empty() {
+        push_prefixed_render_wrapped(out, "  ", "  ", details, width, style);
+    }
+}
+
 /// 用户气泡渲染：折行 + 前缀，并把 `@path` 片段单独上高亮样式。
 fn push_wrapped_user_render(
     out: &mut Vec<Line<'static>>,
@@ -1314,6 +1337,7 @@ mod tests {
     #[test]
     fn non_file_tool_cannot_render_injected_file_change() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "web_search".into(),
             summary: "tool web_search ok".into(),
@@ -1505,6 +1529,7 @@ mod tests {
     #[test]
     fn successful_tool_call_does_not_use_green_transcript_accent() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "web_search".into(),
             summary: "tool web_search ok".into(),
@@ -1526,6 +1551,7 @@ mod tests {
     #[test]
     fn completed_tool_call_keeps_started_input_detail() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "web_search".into(),
             summary: "tool web_search ok".into(),
@@ -1554,6 +1580,7 @@ mod tests {
     #[test]
     fn mcp_tool_call_uses_compact_display_name() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "mcp__pal__ask".into(),
             summary: "tool mcp__pal__ask ok".into(),
@@ -1582,6 +1609,7 @@ mod tests {
     #[test]
     fn running_mcp_tool_call_renders_latest_progress() {
         let lines = ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "mcp__pal__ask".into(),
             summary: r#"tool mcp__pal__ask {"q":"hi"}"#.into(),
@@ -1610,6 +1638,7 @@ mod tests {
     #[test]
     fn failed_tool_call_keeps_input_before_error_detail() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "file_read".into(),
             summary: "tool file_read failed permission denied".into(),
@@ -1637,6 +1666,7 @@ mod tests {
     #[test]
     fn typed_outcome_controls_tool_state_instead_of_summary_text() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "file_read".into(),
             summary: "tool file_read failed misleading legacy text".into(),
@@ -1659,6 +1689,7 @@ mod tests {
     #[test]
     fn non_success_http_outcome_is_visible_and_failed() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "web_fetch".into(),
             summary: "tool web_fetch http_status=404".into(),
@@ -1688,6 +1719,7 @@ mod tests {
     #[test]
     fn successful_hard_termination_renders_signal_without_error_state() {
         let lines = HistoryEntry::Tool(ToolCell {
+            turn_id: None,
             id: "toolu_1".into(),
             name: "write_stdin".into(),
             summary: "tool write_stdin terminated_signal=9".into(),
@@ -1813,11 +1845,38 @@ mod tests {
         let error_lines = HistoryEntry::Error(super::ErrorCell {
             text: "x".into(),
             leading_gap_after_flushed_user: true,
+            indent_continuations: true,
         })
         .display_lines_with_width(Some(8));
 
         assert!(status_lines.iter().all(|line| line.width() <= 2));
         assert!(error_lines.iter().all(|line| line.width() <= 8));
+    }
+
+    #[test]
+    fn startup_error_details_align_with_error_label() {
+        let lines = HistoryEntry::Error(super::ErrorCell {
+            text: "Session startup failed:\n读取 ACN.md 失败\n\nNo active session.\nUse /new to try again."
+                .into(),
+            leading_gap_after_flushed_user: true,
+            indent_continuations: false,
+        })
+        .display_lines_with_width(Some(80));
+        let rendered = lines
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            rendered,
+            vec![
+                "  Error Session startup failed:",
+                "  读取 ACN.md 失败",
+                "  ",
+                "  No active session.",
+                "  Use /new to try again.",
+            ]
+        );
     }
 
     #[test]

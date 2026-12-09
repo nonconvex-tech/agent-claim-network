@@ -23,13 +23,17 @@ use crate::agent::{
 };
 use crate::api::{
     build_embedding_client, AgentTurnLoop, AnthropicProviderAdapter, MemoryReviewLoop,
-    OpenAiCompatibleChatProviderAdapter, ProviderAdapter, StructuredJsonCaller,
-    MEMORY_REVIEW_MAX_TOOL_LOOP_TURNS,
+    OpenAiCompatibleChatProviderAdapter, OpenAiCompatibleResponsesProviderAdapter, ProviderAdapter,
+    StructuredJsonCaller, MEMORY_REVIEW_MAX_TOOL_LOOP_TURNS,
 };
 use crate::attachment::AttachmentLimits;
 use crate::claim::AgentId;
 use crate::config::{Config, LlmChatConfig, LlmProvider, ResolvedUpstream};
 use crate::delegation::{DelegationRunnerConfig, DelegationWaitConfig, LlmDelegationExecutor};
+use crate::maintainer::arbitration::{
+    lease_base_duration, ArbitrationContextBuilder, ArbitrationService, ArbitrationStore,
+    LlmArbitrationEvaluator, ResolutionService, SystemArbitrationClock,
+};
 use crate::maintainer::http_client::HttpMaintainerClient;
 use crate::maintainer::traits::MaintainerClient;
 use crate::maintainer::Maintainer;
@@ -43,10 +47,12 @@ use crate::router::{
 use crate::session::SessionStore;
 use crate::session_search::{SessionSearchConfig, SessionSearchService, SessionSearchSummarizer};
 use crate::skill::SkillRegistry;
+use crate::storage::paths;
 use crate::tool::ToolRegistry;
 
 const ROUTER_VECTOR_WORKER_TASK_NAME: &str = "router_vector_worker";
 const ROUTER_REFRESH_WORKER_TASK_NAME: &str = "router_refresh_worker";
+const MAINTAINER_LLM_WEBSOCKET_CAPACITY: usize = 1;
 const REQUIRED_SESSION_PROMPTS: &[&str] = &[
     "agent_system",
     "inbox_policy_update_internalize",
@@ -127,11 +133,21 @@ pub fn build_agent_cli_session_engine_with_mcp(
         session_search_summarizer,
         SessionSearchConfig::from(&cfg.agent.tool),
     ));
-    let attachment_limits = AttachmentLimits::from(&cfg.agent.attachment);
+    let attachment_limits = AttachmentLimits::from_configs(&cfg.agent.attachment, &cfg.agent.tool);
     let mut base_tool_registry = ToolRegistry::new(&cfg.agent.tool)?
+        .with_file_write_lock_root(paths::base_acn_home_file_write_locks_dir(
+            cfg.storage.base_acn_home(),
+        ))
         .with_process_id_attempts(cfg.agent.session.id_mint_max_attempts())
         .with_process_owner_agent_id(context.agent_id.clone())
+        .with_local_knowledge(
+            context.claim_store.clone(),
+            cfg.agent_home(&context.agent_id),
+            context.agent_id.clone(),
+        )
+        .with_claim_runner(runner.clone())
         .with_memory_store(context.memory_store.clone())
+        .with_memory_enabled(cfg.agent.memory.enabled)
         .with_session_search(session_search)
         .with_attachment_limits(attachment_limits);
     if let Some(router) = context.router.clone() {
@@ -204,6 +220,9 @@ pub fn build_agent_cli_session_engine_with_mcp(
         memory_review_tool_registry,
         MEMORY_REVIEW_MAX_TOOL_LOOP_TURNS,
         chat.max_tokens,
+        chat.retry_count,
+        Duration::from_millis(chat.retry_base_delay_ms),
+        Duration::from_millis(chat.retry_max_delay_ms),
     ));
     let mut engine = SessionEngine::new(
         runner,
@@ -227,8 +246,10 @@ pub fn build_agent_cli_session_engine_with_mcp(
     .with_session_search_sqlite_busy_timeout(std::time::Duration::from_millis(
         cfg.agent.tool.session_search_sqlite_busy_timeout_ms,
     ))
+    .with_fork_memory_review(cfg.agent.session.memory_review.enabled)
     .with_fork_memory_review_interval_turns(cfg.agent.session.memory_review.interval_turns)
-    .with_attachment_config(cfg.agent.attachment.clone());
+    .with_attachment_config(cfg.agent.attachment.clone())
+    .with_dream_config(cfg.agent.dream.clone());
     if let Some(mcp_manager) = engine_mcp_manager {
         engine = engine.with_mcp_manager(mcp_manager);
     }
@@ -253,13 +274,24 @@ pub async fn build_refreshed_mcp_manager(cfg: &Config) -> Arc<McpConnectionManag
 }
 
 pub(crate) fn build_provider_adapter(cfg: &Config) -> anyhow::Result<Arc<dyn ProviderAdapter>> {
-    let chat = &cfg.agent.llm;
+    build_provider_adapter_for(
+        &cfg.agent.llm,
+        "agent.llm",
+        cfg.agent.session.subagents.max_concurrent.saturating_add(3),
+    )
+}
+
+fn build_provider_adapter_for(
+    chat: &LlmChatConfig,
+    config_path: &str,
+    responses_websocket_capacity: usize,
+) -> anyhow::Result<Arc<dyn ProviderAdapter>> {
     match chat.provider {
         LlmProvider::Anthropic => {
             let key = chat
                 .api_key
                 .clone()
-                .with_context(|| missing_loaded_api_key_message(chat))?;
+                .with_context(|| missing_loaded_api_key_message(chat, config_path))?;
             Ok(Arc::new(
                 AnthropicProviderAdapter::new(
                     key,
@@ -271,14 +303,19 @@ pub(crate) fn build_provider_adapter(cfg: &Config) -> anyhow::Result<Arc<dyn Pro
                     Duration::from_millis(chat.retry_base_delay_ms),
                     Duration::from_millis(chat.retry_max_delay_ms),
                 )?
-                .with_reasoning_effort(chat.reasoning_effort),
+                .with_reasoning_effort(chat.reasoning_effort)
+                .with_sampling_parameters(chat.temperature, chat.top_p)
+                .with_thinking(
+                    chat.anthropic_thinking,
+                    chat.anthropic_thinking_budget_tokens,
+                ),
             ))
         }
-        LlmProvider::OpenAiCompatibleChat => {
+        LlmProvider::OpenAiChat => {
             let key = chat
                 .api_key
                 .clone()
-                .with_context(|| missing_loaded_api_key_message(chat))?;
+                .with_context(|| missing_loaded_api_key_message(chat, config_path))?;
             Ok(Arc::new(
                 OpenAiCompatibleChatProviderAdapter::new(
                     key,
@@ -289,18 +326,38 @@ pub(crate) fn build_provider_adapter(cfg: &Config) -> anyhow::Result<Arc<dyn Pro
                     Duration::from_millis(chat.retry_base_delay_ms),
                     Duration::from_millis(chat.retry_max_delay_ms),
                 )?
-                .with_reasoning_effort(chat.reasoning_effort),
+                .with_reasoning_effort(chat.reasoning_effort)
+                .with_sampling_parameters(chat.temperature, chat.top_p),
             ))
+        }
+        LlmProvider::OpenAiResponses => {
+            let key = chat
+                .api_key
+                .clone()
+                .with_context(|| missing_loaded_api_key_message(chat, config_path))?;
+            let adapter = OpenAiCompatibleResponsesProviderAdapter::new(
+                key,
+                chat.endpoint.clone(),
+                chat.model.clone(),
+                Duration::from_secs(chat.timeout_secs),
+                chat.retry_count,
+                Duration::from_millis(chat.retry_base_delay_ms),
+                Duration::from_millis(chat.retry_max_delay_ms),
+            )?
+            .with_reasoning_effort(chat.reasoning_effort)
+            .with_sampling_parameters(chat.temperature, chat.top_p)
+            .with_websockets(chat.supports_websockets, responses_websocket_capacity)?;
+            Ok(Arc::new(adapter))
         }
     }
 }
 
-fn missing_loaded_api_key_message(chat: &LlmChatConfig) -> String {
+fn missing_loaded_api_key_message(chat: &LlmChatConfig, config_path: &str) -> String {
     if chat.api_key_env.trim().is_empty() {
-        "[agent.llm].api_key_env 为空，无法读取 LLM provider API key".to_string()
+        format!("[{config_path}].api_key_env 为空，无法读取 LLM provider API key")
     } else {
         format!(
-            "[agent.llm].api_key_env '{}' 对应的环境变量为空，无法读取 LLM provider API key",
+            "[{config_path}].api_key_env '{}' 对应的环境变量为空，无法读取 LLM provider API key",
             chat.api_key_env
         )
     }
@@ -366,6 +423,60 @@ pub fn build_maintainer_service(cfg: &Config) -> Arc<Maintainer> {
             cfg.maintainer.history.clone(),
         ),
     ))
+}
+
+pub fn build_maintainer_arbitration_service(
+    cfg: &Config,
+    maintainer: Arc<Maintainer>,
+    router: Arc<dyn RouterClient>,
+) -> anyhow::Result<Option<Arc<ArbitrationService>>> {
+    if !cfg.maintainer.arbitration.enabled {
+        return Ok(None);
+    }
+    let llm = cfg
+        .maintainer
+        .llm
+        .as_ref()
+        .context("maintainer arbitration 已启用，但缺少 [maintainer.llm]")?;
+    let provider =
+        build_provider_adapter_for(llm, "maintainer.llm", MAINTAINER_LLM_WEBSOCKET_CAPACITY)?;
+    let caller = Arc::new(StructuredJsonCaller::new(
+        provider,
+        llm.max_tokens,
+        llm.retry_count,
+        Duration::from_millis(llm.retry_base_delay_ms),
+        Duration::from_millis(llm.retry_max_delay_ms),
+    ));
+    let prompts = Arc::new(PromptRegistry::from_config(&cfg.prompt)?);
+    prompts.validate_renderable(&[
+        "maintainer_arbitration_proposal",
+        "maintainer_arbitration_verification",
+    ])?;
+    let evaluator = Arc::new(LlmArbitrationEvaluator::new(
+        caller,
+        prompts,
+        llm,
+        cfg.maintainer.arbitration.confidence_threshold,
+    )?);
+    let store = ArbitrationStore::new(cfg.storage.team_root.clone());
+    let context_builder = ArbitrationContextBuilder::new(
+        store.clone(),
+        router,
+        cfg.maintainer.arbitration.clone(),
+        llm.clone(),
+    );
+    let resolution_service = ResolutionService::new(maintainer, store.clone());
+    Ok(Some(Arc::new(ArbitrationService::new(
+        store,
+        context_builder,
+        evaluator,
+        resolution_service,
+        cfg.maintainer.arbitration.clone(),
+        llm.model.clone(),
+        lease_base_duration(llm)?,
+        cfg.maintainer.id_mint_max_attempts(),
+        Arc::new(SystemArbitrationClock),
+    ))))
 }
 
 pub fn spawn_router_vector_worker(
@@ -616,13 +727,20 @@ mod tests {
                     mint_max_retries: crate::config::DEFAULT_ID_MINT_MAX_RETRIES,
                 },
                 auth: Default::default(),
+                arbitration: Default::default(),
+                llm: None,
             },
             agent: AgentConfig {
                 llm: LlmChatConfig {
                     provider: LlmProvider::Anthropic,
                     endpoint: "http://127.0.0.1:1".into(),
                     model: "test-model".into(),
-                    reasoning_effort: crate::config::ReasoningEffort::None,
+                    reasoning_effort: None,
+                    anthropic_thinking: crate::config::AnthropicThinking::Auto,
+                    anthropic_thinking_budget_tokens: None,
+                    supports_websockets: false,
+                    temperature: None,
+                    top_p: None,
                     api_key_env: "ANTHROPIC_API_KEY".into(),
                     max_tokens: 1024,
                     context_window: crate::config::DEFAULT_LLM_CONTEXT_WINDOW,
@@ -655,6 +773,36 @@ mod tests {
     fn write_session_prompts(root: &std::path::Path) {
         for name in REQUIRED_SESSION_PROMPTS {
             std::fs::write(root.join(format!("{name}.j2")), format!("test {name}")).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn session_start_does_not_require_dream_templates() {
+        for dream_enabled in [false, true] {
+            for content in [None, Some("{% invalid_dream_tag %}")] {
+                let team = tempfile::tempdir().unwrap();
+                let hosts = tempfile::tempdir().unwrap();
+                let prompts = tempfile::tempdir().unwrap();
+                write_session_prompts(prompts.path());
+                for name in ["claim_dream", "dream_compaction"] {
+                    let path = prompts.path().join(format!("{name}.j2"));
+                    if let Some(content) = content {
+                        tokio::fs::write(path, content).await.unwrap();
+                    }
+                }
+                let mut c = cfg(
+                    team.path().to_path_buf(),
+                    hosts.path().to_path_buf(),
+                    prompts.path().to_path_buf(),
+                );
+                c.agent.dream.enable = dream_enabled;
+                let upstream = c.upstreams.get_mut("dev").unwrap();
+                upstream.router_endpoint.clear();
+                upstream.maintainer_endpoint.clear();
+                let upstream = c.resolve_upstream(None).unwrap();
+                let engine = build_agent_cli_session_engine(&c, &upstream).unwrap();
+                engine.start_session(1, |_| {}).await.unwrap();
+            }
         }
     }
 
@@ -706,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_compatible_chat_provider_builds_http_cli_session_engine() {
+    fn openai_chat_provider_builds_http_cli_session_engine() {
         let team = tempfile::tempdir().unwrap();
         let hosts = tempfile::tempdir().unwrap();
         let prompts = tempfile::tempdir().unwrap();
@@ -716,11 +864,34 @@ mod tests {
             hosts.path().to_path_buf(),
             prompts.path().to_path_buf(),
         );
-        c.agent.llm.provider = LlmProvider::OpenAiCompatibleChat;
+        c.agent.llm.provider = LlmProvider::OpenAiChat;
         c.agent.llm.api_key_env = "EXAMPLE_LLM_API_KEY".into();
         c.agent.llm.api_key = Some("test-key".into());
         c.agent.llm.endpoint = "http://127.0.0.1:1".into();
         c.agent.llm.model = "test-chat-model".into();
+
+        let upstream = c.resolve_upstream(None).unwrap();
+        let engine = build_agent_cli_session_engine(&c, &upstream);
+
+        assert!(engine.is_ok());
+    }
+
+    #[test]
+    fn openai_responses_provider_builds_http_cli_session_engine() {
+        let team = tempfile::tempdir().unwrap();
+        let hosts = tempfile::tempdir().unwrap();
+        let prompts = tempfile::tempdir().unwrap();
+        write_session_prompts(prompts.path());
+        let mut c = cfg(
+            team.path().to_path_buf(),
+            hosts.path().to_path_buf(),
+            prompts.path().to_path_buf(),
+        );
+        c.agent.llm.provider = LlmProvider::OpenAiResponses;
+        c.agent.llm.api_key_env = "EXAMPLE_LLM_API_KEY".into();
+        c.agent.llm.api_key = Some("test-key".into());
+        c.agent.llm.endpoint = "http://127.0.0.1:1/v1".into();
+        c.agent.llm.model = "test-responses-model".into();
 
         let upstream = c.resolve_upstream(None).unwrap();
         let engine = build_agent_cli_session_engine(&c, &upstream);
@@ -742,10 +913,8 @@ mod tests {
 
         for (provider, expected_error) in [
             (LlmProvider::Anthropic, "Anthropic Messages endpoint"),
-            (
-                LlmProvider::OpenAiCompatibleChat,
-                "Chat Completions endpoint",
-            ),
+            (LlmProvider::OpenAiChat, "Chat Completions endpoint"),
+            (LlmProvider::OpenAiResponses, "Responses endpoint"),
         ] {
             c.agent.llm.provider = provider;
             c.agent.llm.endpoint = "llm.example.com/v1".into();

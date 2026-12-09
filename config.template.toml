@@ -32,10 +32,11 @@ model = "text-embedding-3-small"
 api_key_env = "EMBEDDING_API_KEY"
 
 [router.rerank]
-provider = "openai_compatible_chat"
-endpoint = "https://api.openai.com/v1/chat/completions"
+provider = "openai_responses"
+endpoint = "https://api.openai.com/v1"
 model = "gpt-5.6-luna"
-api_key_env = "OPENAI_API_KEY"
+reasoning_effort = "none" # 显式关闭思考；删除此项则采用上游默认行为
+api_key_env = "ACN_LLM_API_KEY"
 
 # 默认只监听本机；对外部署时按实际网络边界修改。
 [maintainer.daemon]
@@ -49,11 +50,33 @@ password_env = "ACN_MAINTAINER_ADMIN_PASSWORD"
 [maintainer.auth.team]
 enabled = false
 
+[maintainer.arbitration]
+enabled = false
+mode = "shadow"
+confidence_threshold = 0.90
+max_source_claims = 20
+
+# 仅在 maintainer.arbitration.enabled=true 时需要。
+# [maintainer.llm]
+# provider = "openai_responses"
+# endpoint = "https://api.openai.com/v1"
+# model = "gpt-5.6-luna"
+# api_key_env = "ACN_LLM_API_KEY"
+# max_tokens = 65536
+# context_window = 200000
+# timeout_secs = 300
+# retry_count = 2
+# retry_base_delay_ms = 500
+# retry_max_delay_ms = 5000
+
+[agent.dream]
+enable = true
+min_interval_hours = 24
+
 [agent.llm]
-provider = "openai_compatible_chat"
-endpoint = ""
-model = ""
-reasoning_effort = "none"
+provider = "openai_responses"
+endpoint = "https://api.openai.com/v1"
+model = "gpt-5.6-luna"
 api_key_env = "ACN_LLM_API_KEY"
 max_tokens = 65536
 context_window = 200000

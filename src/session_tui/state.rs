@@ -16,7 +16,7 @@ use crate::session::{HistoricalTimelineTurn, TurnJournalStatus, TurnJournalTimel
 use chrono::Local;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,12 +27,15 @@ use super::at_path_completion::{AtPathCompletionLimits, AtPathDirectoryEntry};
 use super::attachment::AttachmentError;
 use super::bottom_pane::{BottomPane, InputDraft};
 use super::cell::user_text_display_lines;
+use super::claim_panel::{ClaimPanelAction, ClaimPanelState};
 use super::input_queue::{InputQueueState, PendingInputPreview, QueuedInput};
 use super::mcp_panel::{McpPanelKeyAction, McpPanelRequest, McpPanelState};
 use super::process_panel::{ProcessPanelKeyAction, ProcessPanelState, ProcessTerminationTarget};
 use super::runtime::McpOperationOutcome;
 use super::theme::{blue_style, muted_style, surface_style};
-use super::transcript::{ScrollbackLines, ShellCommandCompletion, TranscriptState};
+use super::transcript::{
+    BackgroundToolUpdate, ScrollbackLines, ShellCommandCompletion, TranscriptState,
+};
 use super::turn_animation::TurnAnimationState;
 
 const FOCUS_INPUT_GRACE: Duration = Duration::from_secs(90);
@@ -62,21 +65,27 @@ pub struct SessionTuiState {
     focus_last_user_activity: Option<Instant>,
     turn_animation: TurnAnimationState,
     pending_user_echo: Option<String>,
+    active_turn_id: Option<String>,
     pending_tool_boundary_steer: Option<String>,
     interrupted_background_processes: BTreeSet<String>,
+    pending_background_tool_completions: BTreeMap<(String, String), BackgroundToolCompletion>,
+    scrollback_rewrite_required: bool,
     turn_in_flight: bool,
     committed_turn_finishing: bool,
     shell_in_flight: bool,
+    foreground_task_started_at: Option<Instant>,
     status_notice: Option<String>,
     start_separator_flushed: bool,
     attachment_cfg: AttachmentConfig,
     mcp_panel: McpPanelState,
     process_panel: ProcessPanelState,
+    claim_panel: ClaimPanelState,
     delegation_panel: DelegationPanelState,
     input_revision: u64,
     at_path_scan_generation: u64,
     pending_at_path_scans: BTreeSet<u64>,
     pending_clipboard_image_reads: usize,
+    interaction_generation: u64,
     next_input_submission_sequence: u64,
 }
 
@@ -115,8 +124,42 @@ pub(super) struct ContributionSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContributionKind {
     Inbox,
-    Compact,
     Finalize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackgroundToolCompletion {
+    status: String,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    success: bool,
+}
+
+impl BackgroundToolCompletion {
+    fn outcome(&self) -> ToolExecutionOutcome {
+        if self.status == "terminated" || self.signal.is_some() {
+            ToolExecutionOutcome::ProcessTerminated {
+                signal: self.signal,
+            }
+        } else {
+            ToolExecutionOutcome::ProcessExit {
+                exit_code: self.exit_code,
+                success: self.success,
+            }
+        }
+    }
+}
+
+fn is_elapsed_title_status(status: SessionRuntimeStatus) -> bool {
+    matches!(
+        status,
+        SessionRuntimeStatus::Initializing
+            | SessionRuntimeStatus::Running
+            | SessionRuntimeStatus::SyncingInbox
+            | SessionRuntimeStatus::Compacting
+            | SessionRuntimeStatus::Resuming
+            | SessionRuntimeStatus::Finalizing
+    )
 }
 
 impl Default for SessionTuiState {
@@ -144,21 +187,27 @@ impl Default for SessionTuiState {
             focus_last_user_activity: None,
             turn_animation: TurnAnimationState::default(),
             pending_user_echo: None,
+            active_turn_id: None,
             pending_tool_boundary_steer: None,
             interrupted_background_processes: BTreeSet::new(),
+            pending_background_tool_completions: BTreeMap::new(),
+            scrollback_rewrite_required: false,
             turn_in_flight: false,
             committed_turn_finishing: false,
             shell_in_flight: false,
+            foreground_task_started_at: None,
             status_notice: None,
             start_separator_flushed: false,
             attachment_cfg: AttachmentConfig::default(),
             mcp_panel: McpPanelState::default(),
             process_panel: ProcessPanelState::default(),
+            claim_panel: ClaimPanelState::default(),
             delegation_panel: DelegationPanelState::default(),
             input_revision: 0,
             at_path_scan_generation: 0,
             pending_at_path_scans: BTreeSet::new(),
             pending_clipboard_image_reads: 0,
+            interaction_generation: 0,
             next_input_submission_sequence: 0,
         }
     }
@@ -167,6 +216,12 @@ impl Default for SessionTuiState {
 impl SessionTuiState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn foreground_task_elapsed_secs(&self) -> u64 {
+        self.foreground_task_started_at
+            .map(|started_at| started_at.elapsed().as_secs())
+            .unwrap_or(0)
     }
 
     fn bump_input_revision(&mut self) {
@@ -183,6 +238,9 @@ impl SessionTuiState {
         self.refresh_focus_timer();
         match event {
             SessionEvent::StartupProgress { label } => {
+                if self.status != SessionRuntimeStatus::Initializing {
+                    self.foreground_task_started_at = Some(Instant::now());
+                }
                 self.status = SessionRuntimeStatus::Initializing;
                 self.transcript.set_activity(Some(label));
             }
@@ -195,6 +253,13 @@ impl SessionTuiState {
                 self.bottom_pane.set_finalize_failed(false);
             }
             SessionEvent::StatusChanged { status } => {
+                let was_foreground_task = is_elapsed_title_status(self.status);
+                let is_foreground_task = is_elapsed_title_status(status);
+                if is_foreground_task && (!was_foreground_task || self.status != status) {
+                    self.foreground_task_started_at = Some(Instant::now());
+                } else if !is_foreground_task {
+                    self.foreground_task_started_at = None;
+                }
                 self.status = status;
                 if matches!(
                     status,
@@ -224,6 +289,10 @@ impl SessionTuiState {
                     SessionRuntimeStatus::Compacting => {
                         self.transcript.set_activity(None);
                     }
+                    SessionRuntimeStatus::Resuming => {
+                        self.transcript
+                            .set_activity(Some("waiting for target finalization...".into()));
+                    }
                     SessionRuntimeStatus::Finalizing => {
                         self.transcript
                             .set_activity(Some(self.finalizing_activity_label()));
@@ -235,8 +304,11 @@ impl SessionTuiState {
                     }
                 }
             }
+            SessionEvent::TurnStarted { turn_id } => {
+                self.active_turn_id = Some(turn_id);
+            }
             SessionEvent::Warning { message } => {
-                self.push_system(format!("Warning: {message}"));
+                self.transcript.push_warning(format!("Warning: {message}"));
             }
             SessionEvent::ContextUsageUpdated { used_tokens } => {
                 if self.status != SessionRuntimeStatus::Compacting {
@@ -256,6 +328,12 @@ impl SessionTuiState {
             SessionEvent::AssistantTextDelta { text } => {
                 self.transcript.set_activity(None);
                 self.transcript.push_assistant_delta(text);
+            }
+            SessionEvent::AssistantOutputAccepted => {
+                self.transcript.accept_active_assistant_output();
+            }
+            SessionEvent::AssistantOutputDiscarded => {
+                self.transcript.discard_active_assistant();
             }
             SessionEvent::AssistantMessageCompleted { text } => {
                 self.transcript.set_activity(None);
@@ -277,7 +355,8 @@ impl SessionTuiState {
             }
             SessionEvent::ToolCallStarted { id, name, summary } => {
                 self.transcript.set_activity(None);
-                self.transcript.push_tool_started(id, name, summary);
+                self.transcript
+                    .push_tool_started(self.active_turn_id.clone(), id, name, summary);
             }
             SessionEvent::ToolCallSkipped {
                 id,
@@ -299,42 +378,56 @@ impl SessionTuiState {
             } => {
                 self.network.record_tool_summary(&summary);
                 self.transcript
-                    .complete_tool(id, summary, file_change, outcome);
+                    .complete_tool(id.clone(), summary, file_change, outcome);
+                self.apply_pending_background_tool_completion(&id);
                 if self.status == SessionRuntimeStatus::Running {
                     self.transcript.set_activity(Some("thinking...".into()));
                 }
             }
             SessionEvent::ToolCallInterrupted { id, summary } => {
                 self.capture_interrupted_background_process(&summary);
-                self.transcript.interrupt_tool(id, summary);
+                self.transcript.interrupt_tool(id.clone(), summary);
+                self.apply_pending_background_tool_completion(&id);
             }
             SessionEvent::BackgroundProcessCompleted {
-                process_id,
+                process_id: _,
+                originating_turn_id,
+                originating_tool_use_id,
                 owner_agent_id: _,
                 owner_root_session_id: _,
                 owner_subagent_id,
                 status,
                 exit_code,
                 signal,
+                success,
             } => {
-                let owner = owner_subagent_id.as_deref().unwrap_or("main");
-                let terminal_status = signal
-                    .map(|signal| format!("signal {signal}"))
-                    .or_else(|| exit_code.map(|code| format!("exit {code}")))
-                    .unwrap_or_else(|| "exit unknown".into());
-                self.push_system(format!(
-                    "Background process ID={process_id} owner={owner} {status} ({terminal_status})"
-                ));
+                if owner_subagent_id.is_none() {
+                    if let (Some(turn_id), Some(tool_use_id)) =
+                        (originating_turn_id, originating_tool_use_id)
+                    {
+                        self.apply_background_tool_completion(
+                            turn_id,
+                            tool_use_id,
+                            BackgroundToolCompletion {
+                                status,
+                                exit_code,
+                                signal,
+                                success,
+                            },
+                        );
+                    }
+                }
             }
             SessionEvent::BackgroundProcessStarted { .. }
             | SessionEvent::BackgroundProcessOutput { .. }
             | SessionEvent::BackgroundProcessStateChanged { .. } => {
-                // 生命周期信号用于 journal / 外部控制面；TUI 仅在 terminal completion 时写入
-                // 一行稳定的 transcript，避免后台输出触发滚动噪声。
+                // 生命周期信号用于 journal / 外部控制面；TUI 不把它们写进 transcript，
+                // 避免后台输出与状态变化产生滚动噪声。
             }
             SessionEvent::UserShellCommandStarted { command } => {
                 self.network.clear_last_contribution();
                 self.status = SessionRuntimeStatus::Running;
+                self.foreground_task_started_at = Some(Instant::now());
                 self.shell_in_flight = true;
                 self.transcript
                     .set_activity(Some("running shell command...".into()));
@@ -352,6 +445,7 @@ impl SessionTuiState {
             } => {
                 self.message_count = message_count;
                 self.status = SessionRuntimeStatus::Open;
+                self.foreground_task_started_at = None;
                 self.shell_in_flight = false;
                 self.transcript.set_activity(None);
                 self.transcript.complete_shell(
@@ -368,6 +462,7 @@ impl SessionTuiState {
             }
             SessionEvent::UserShellCommandFailed { command, error } => {
                 self.status = SessionRuntimeStatus::Open;
+                self.foreground_task_started_at = None;
                 self.shell_in_flight = false;
                 self.transcript.set_activity(None);
                 self.transcript.fail_shell(command, error);
@@ -379,6 +474,7 @@ impl SessionTuiState {
                 self.message_count = message_count;
                 self.turn_count = self.turn_count.saturating_add(1);
                 self.status = SessionRuntimeStatus::Open;
+                self.foreground_task_started_at = None;
                 self.turn_in_flight = false;
                 self.committed_turn_finishing = true;
                 self.transcript.set_activity(None);
@@ -438,30 +534,26 @@ impl SessionTuiState {
                 recap_start_index: _,
                 recap_end_index: _,
             } => {
+                if self.status != SessionRuntimeStatus::Compacting {
+                    self.foreground_task_started_at = Some(Instant::now());
+                }
                 self.status = SessionRuntimeStatus::Compacting;
                 self.transcript.set_activity(None);
+                self.network.clear_last_contribution();
             }
-            SessionEvent::CompactionCompleted {
-                compacted_until: _,
-                recapped_until: _,
-                new_claim_ids,
-                updated_claim_ids,
-                new_dispute_ids,
-            } => {
+            SessionEvent::CompactionCompleted { compacted_until: _ } => {
+                if self.turn_in_flight {
+                    self.status = SessionRuntimeStatus::Running;
+                    self.foreground_task_started_at = Some(Instant::now());
+                }
                 self.transcript.set_activity(None);
-                self.network.last_contribution = Some(ContributionSnapshot {
-                    kind: ContributionKind::Compact,
-                    processed: None,
-                    new_claims: new_claim_ids.len(),
-                    updated_claims: updated_claim_ids.len(),
-                    deprecated_claims: 0,
-                    new_disputes: new_dispute_ids.len(),
-                });
             }
+            SessionEvent::RecapRequested { .. } => {}
             SessionEvent::CompactionFailed { error } => {
                 self.status = SessionRuntimeStatus::Error;
+                self.foreground_task_started_at = None;
                 self.transcript.set_activity(None);
-                self.push_error(format!("Compaction failed: {error}"));
+                self.push_error(compaction_failure_message(error));
             }
             SessionEvent::InboxStarted => {
                 self.transcript
@@ -502,6 +594,7 @@ impl SessionTuiState {
                 self.push_error(format!("Inbox failed: {error}"));
             }
             SessionEvent::SessionClosed => {
+                self.foreground_task_started_at = None;
                 self.turn_in_flight = false;
                 self.shell_in_flight = false;
                 self.committed_turn_finishing = false;
@@ -519,6 +612,7 @@ impl SessionTuiState {
             SessionRuntimeStatus::Running => "running",
             SessionRuntimeStatus::SyncingInbox => "syncing inbox",
             SessionRuntimeStatus::Compacting => "compacting",
+            SessionRuntimeStatus::Resuming => "resuming",
             SessionRuntimeStatus::Finalizing => "finalizing",
             SessionRuntimeStatus::Error => "error",
             SessionRuntimeStatus::Closed => "closed",
@@ -579,6 +673,7 @@ impl SessionTuiState {
     pub(super) fn open_mcp_panel(&mut self) {
         self.delegation_panel.visible = false;
         self.process_panel.close();
+        self.claim_panel.close();
         self.mcp_panel.open();
     }
 
@@ -589,6 +684,7 @@ impl SessionTuiState {
     pub(super) fn open_process_panel(&mut self) {
         self.delegation_panel.visible = false;
         self.mcp_panel.close();
+        self.claim_panel.close();
         self.process_panel.open();
     }
 
@@ -626,6 +722,58 @@ impl SessionTuiState {
         self.process_panel
             .visible()
             .then(|| self.process_panel.render_lines(width, height))
+    }
+
+    pub(super) fn open_claim_panel(&mut self) {
+        self.delegation_panel.visible = false;
+        self.mcp_panel.close();
+        self.process_panel.close();
+        self.claim_panel.open();
+    }
+
+    pub(super) fn claim_panel_visible(&self) -> bool {
+        self.claim_panel.visible()
+    }
+    pub(super) fn paste_claim_panel(&mut self, pasted: &str) {
+        self.claim_panel.handle_paste(pasted);
+    }
+    pub(super) fn handle_claim_panel_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        width: u16,
+    ) -> ClaimPanelAction {
+        self.claim_panel.handle_key(key, width)
+    }
+    pub(super) fn set_claim_panel_claim_page(&mut self, page: crate::agent::claims::ClaimListPage) {
+        self.claim_panel.set_claim_page(page);
+    }
+    pub(super) fn set_claim_panel_claim(&mut self, claim: crate::agent::claims::ClaimDetail) {
+        self.claim_panel.set_claim(claim);
+    }
+    pub(super) fn set_claim_panel_trace_page(&mut self, page: crate::agent::claims::TraceListPage) {
+        self.claim_panel.set_trace_page(page);
+    }
+    pub(super) fn set_claim_panel_trace(&mut self, trace: crate::agent::claims::TraceDetail) {
+        self.claim_panel.set_trace(trace);
+    }
+    pub(super) fn fail_claim_panel(&mut self, message: impl Into<String>) {
+        self.claim_panel.fail(message);
+    }
+    pub(super) fn finish_claim_panel_save(
+        &mut self,
+        claim: crate::agent::claims::ClaimDetail,
+        notice: Option<String>,
+    ) {
+        self.claim_panel.finish_save(claim, notice);
+    }
+    pub(super) fn claim_panel_lines(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> Option<Vec<ratatui::text::Line<'static>>> {
+        self.claim_panel
+            .visible()
+            .then(|| self.claim_panel.render_lines(width, height))
     }
 
     pub(super) fn set_mcp_notice(&mut self, notice: impl Into<String>) {
@@ -739,6 +887,7 @@ impl SessionTuiState {
         self.delegation_panel.visible = true;
         self.mcp_panel.close();
         self.process_panel.close();
+        self.claim_panel.close();
         self.delegation_panel.scroll = 0;
     }
 
@@ -861,6 +1010,7 @@ impl SessionTuiState {
                 SessionRuntimeStatus::Running
                     | SessionRuntimeStatus::SyncingInbox
                     | SessionRuntimeStatus::Compacting
+                    | SessionRuntimeStatus::Resuming
                     | SessionRuntimeStatus::Finalizing
             )
     }
@@ -963,6 +1113,10 @@ impl SessionTuiState {
 
     pub(super) fn mark_clipboard_image_read_started(&mut self) {
         self.pending_clipboard_image_reads = self.pending_clipboard_image_reads.saturating_add(1);
+    }
+
+    pub(super) fn discard_clipboard_image_read(&mut self) {
+        self.pending_clipboard_image_reads = self.pending_clipboard_image_reads.saturating_sub(1);
     }
 
     /// 把规格化完成的剪贴板图片挂成 `[Image #N]` 附件。
@@ -1172,6 +1326,14 @@ impl SessionTuiState {
         !self.bottom_pane.finalize_failed() && super::bottom_pane::input_accepts_text(self.status)
     }
 
+    pub(super) fn interaction_generation(&self) -> u64 {
+        self.interaction_generation
+    }
+
+    pub(super) fn bump_interaction_generation(&mut self) {
+        self.interaction_generation = self.interaction_generation.wrapping_add(1);
+    }
+
     pub(super) fn finalize_failed(&self) -> bool {
         self.bottom_pane.finalize_failed()
     }
@@ -1204,30 +1366,116 @@ impl SessionTuiState {
         self.transcript.push_error(message);
     }
 
+    pub(super) fn push_startup_error(&mut self, message: impl Into<String>) {
+        self.transcript.push_startup_error(message);
+    }
+
     pub fn push_system(&mut self, message: impl Into<String>) {
         self.transcript.push_system(message);
+    }
+
+    pub(super) fn begin_target_resume_wait(&mut self, session_id: &str) {
+        self.apply_event(SessionEvent::StatusChanged {
+            status: SessionRuntimeStatus::Resuming,
+        });
+        self.transcript
+            .set_activity(Some(format!("Target resume {session_id} finalizing...")));
+    }
+
+    pub(super) fn finish_resume_inbox_with_warnings(&mut self, warnings: Vec<String>) {
+        self.status = SessionRuntimeStatus::Open;
+        self.foreground_task_started_at = None;
+        self.transcript.set_activity(None);
+        if warnings.is_empty() {
+            return;
+        }
+        self.transcript.push_system("");
+        for warning in warnings {
+            self.transcript.push_warning(warning);
+        }
+        self.transcript.push_system("");
+    }
+
+    pub(super) fn push_resume_inbox_notices(&mut self, events: Vec<SessionEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        debug_assert!(events.iter().all(|event| matches!(
+            event,
+            SessionEvent::Warning { .. } | SessionEvent::InboxFailed { .. }
+        )));
+        self.transcript.push_system("");
+        for event in events {
+            self.apply_event(event);
+        }
+        self.transcript.push_system("");
     }
 
     pub(super) fn last_committed_assistant_text(&self) -> Option<&str> {
         self.transcript.last_committed_assistant_text()
     }
 
-    pub(super) fn reset_for_resumed_session(&mut self) {
+    pub(super) fn reset_for_session_switch(&mut self) {
         self.transcript.clear();
         self.network = NetworkSnapshot::default();
         self.context_used_tokens = None;
         self.turn_animation.reset();
         self.pending_user_echo = None;
+        self.active_turn_id = None;
         self.clear_pending_tool_boundary_steer();
         self.interrupted_background_processes.clear();
+        self.pending_background_tool_completions.clear();
+        self.scrollback_rewrite_required = false;
         self.clear_status_notice();
         self.turn_in_flight = false;
         self.committed_turn_finishing = false;
         self.shell_in_flight = false;
+        self.foreground_task_started_at = None;
         self.bottom_pane.set_finalize_failed(false);
         self.start_separator_flushed = false;
         self.delegation_panel = DelegationPanelState::default();
         self.process_panel = ProcessPanelState::default();
+        self.claim_panel = ClaimPanelState::default();
+    }
+
+    fn apply_background_tool_completion(
+        &mut self,
+        turn_id: String,
+        tool_use_id: String,
+        completion: BackgroundToolCompletion,
+    ) {
+        let key = (turn_id.clone(), tool_use_id.clone());
+        match self
+            .transcript
+            .complete_background_tool(&turn_id, &tool_use_id, completion.outcome())
+        {
+            BackgroundToolUpdate::Updated { was_flushed } => {
+                self.scrollback_rewrite_required |= was_flushed;
+                self.pending_background_tool_completions.remove(&key);
+            }
+            BackgroundToolUpdate::AwaitingToolResult => {
+                self.pending_background_tool_completions
+                    .insert(key, completion);
+            }
+            BackgroundToolUpdate::Ignored => {
+                self.pending_background_tool_completions.remove(&key);
+            }
+        }
+    }
+
+    fn apply_pending_background_tool_completion(&mut self, tool_use_id: &str) {
+        let Some(turn_id) = self.active_turn_id.clone() else {
+            return;
+        };
+        let key = (turn_id.clone(), tool_use_id.to_string());
+        let Some(completion) = self.pending_background_tool_completions.remove(&key) else {
+            return;
+        };
+        self.apply_background_tool_completion(turn_id, tool_use_id.to_string(), completion);
+    }
+
+    pub(super) fn take_scrollback_rewrite_required(&mut self) -> bool {
+        std::mem::take(&mut self.scrollback_rewrite_required)
     }
 
     #[cfg(test)]
@@ -1258,7 +1506,7 @@ impl SessionTuiState {
                             }
                         }
                         TurnJournalTimelineItem::ToolCall(tool) => {
-                            self.push_historical_tool_call(tool);
+                            self.push_historical_tool_call(turn.turn_id.as_deref(), tool);
                         }
                     }
                 }
@@ -1293,7 +1541,7 @@ impl SessionTuiState {
             }
         }
         for tool in &turn.tool_calls {
-            self.push_historical_tool_call(tool);
+            self.push_historical_tool_call(turn.turn_id.as_deref(), tool);
         }
         if assistant_after_tools {
             if let Some(text) = &turn.assistant_text {
@@ -1303,7 +1551,11 @@ impl SessionTuiState {
         }
     }
 
-    fn push_historical_tool_call(&mut self, tool: &crate::session::TurnJournalToolCall) {
+    fn push_historical_tool_call(
+        &mut self,
+        turn_id: Option<&str>,
+        tool: &crate::session::TurnJournalToolCall,
+    ) {
         if let Some(skipped) = &tool.skipped_summary {
             self.transcript.push_tool_skipped(
                 tool.tool_use_id.clone(),
@@ -1315,6 +1567,7 @@ impl SessionTuiState {
             return;
         }
         self.transcript.push_tool_started(
+            turn_id.map(str::to_string),
             tool.tool_use_id.clone(),
             tool.name.clone(),
             tool.started_summary.clone(),
@@ -1346,6 +1599,18 @@ impl SessionTuiState {
                 ToolExecutionOutcome::DispatchFailure,
             );
         }
+        if let (Some(turn_id), Some(completion)) = (turn_id, &tool.background_completion) {
+            let outcome = BackgroundToolCompletion {
+                status: completion.status.clone(),
+                exit_code: completion.exit_code,
+                signal: completion.signal,
+                success: completion.success,
+            }
+            .outcome();
+            let _ = self
+                .transcript
+                .complete_background_tool(turn_id, &tool.tool_use_id, outcome);
+        }
     }
 
     /// 仅供缺少 outcome 的旧 turn journal 使用；新事件必须携带 typed outcome。
@@ -1370,6 +1635,7 @@ impl SessionTuiState {
         self.clear_pending_tool_boundary_steer();
         self.interrupted_background_processes.clear();
         self.status = SessionRuntimeStatus::Running;
+        self.foreground_task_started_at = Some(Instant::now());
         self.turn_in_flight = true;
         self.committed_turn_finishing = false;
         self.turn_animation.begin_turn();
@@ -1410,6 +1676,7 @@ impl SessionTuiState {
         self.refresh_focus_timer();
         self.turn_in_flight = false;
         self.committed_turn_finishing = false;
+        self.foreground_task_started_at = None;
         self.clear_pending_tool_boundary_steer();
         self.clear_settled_status_notice();
     }
@@ -1426,6 +1693,7 @@ impl SessionTuiState {
     fn fail_running_turn_inner(&mut self, error: impl Into<String>, restore_queue: bool) {
         self.refresh_focus_timer();
         self.status = SessionRuntimeStatus::Error;
+        self.foreground_task_started_at = None;
         self.turn_in_flight = false;
         self.committed_turn_finishing = false;
         self.turn_animation.cancel_turn();
@@ -1438,7 +1706,7 @@ impl SessionTuiState {
             self.restore_queued_inputs_to_composer();
         }
         self.transcript
-            .push_turn_error(format!("Turn failed: {}", error.into()));
+            .push_turn_error(turn_failure_message(error.into()));
     }
 
     #[cfg(test)]
@@ -1453,6 +1721,7 @@ impl SessionTuiState {
     fn cancel_running_turn_inner(&mut self, reason: impl Into<String>, restore_queue: bool) {
         self.refresh_focus_timer();
         self.status = SessionRuntimeStatus::Open;
+        self.foreground_task_started_at = None;
         self.turn_in_flight = false;
         self.committed_turn_finishing = false;
         self.turn_animation.cancel_turn();
@@ -1495,6 +1764,7 @@ impl SessionTuiState {
         self.refresh_focus_timer();
         self.turn_in_flight = false;
         self.committed_turn_finishing = false;
+        self.foreground_task_started_at = None;
         self.turn_animation.cancel_turn();
         self.transcript.set_activity(None);
         self.pending_user_echo = None;
@@ -1506,6 +1776,7 @@ impl SessionTuiState {
     pub fn interrupt_running_turn_for_steer(&mut self, reason: impl Into<String>) {
         self.refresh_focus_timer();
         self.status = SessionRuntimeStatus::Open;
+        self.foreground_task_started_at = None;
         self.turn_in_flight = false;
         self.committed_turn_finishing = false;
         self.turn_animation.cancel_turn();
@@ -1554,6 +1825,14 @@ impl SessionTuiState {
     ) -> Vec<QueuedInput> {
         self.input_queue
             .drain_inputs_for_restore_before(restore_before)
+    }
+
+    pub(super) fn discard_queued_inputs_in_submission_range(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> usize {
+        self.input_queue.discard_submission_range(start, end)
     }
 
     pub(super) fn restore_latest_queued_input_to_composer(&mut self) -> bool {
@@ -1721,6 +2000,22 @@ impl SessionTuiState {
 
     pub(super) fn mark_start_separator_flushed(&mut self) {
         self.start_separator_flushed = true;
+    }
+}
+
+fn compaction_failure_message(error: String) -> String {
+    if error.starts_with("Compaction failed repeatedly.") {
+        error
+    } else {
+        format!("Compaction failed: {error}")
+    }
+}
+
+fn turn_failure_message(error: String) -> String {
+    if error.starts_with("Context compaction failed:") {
+        error
+    } else {
+        format!("Turn failed: {error}")
     }
 }
 
@@ -2433,6 +2728,26 @@ mod tests {
         assert!(state
             .transcript_text()
             .contains("输入内容已变化，请重新添加图片"));
+    }
+
+    #[test]
+    fn discarded_cross_session_clipboard_result_releases_pending_slot_without_notice() {
+        let mut state = SessionTuiState::new();
+        state.set_attachment_config(AttachmentConfig {
+            max_files_per_turn: 1,
+            ..AttachmentConfig::default()
+        });
+        let Some((_limits, _revision)) = state.begin_clipboard_image_read().unwrap() else {
+            panic!("Clipboard image should be enabled by default");
+        };
+        state.mark_clipboard_image_read_started();
+        state.discard_clipboard_image_read();
+
+        let Some((_limits, _revision)) = state.begin_clipboard_image_read().unwrap() else {
+            panic!("Discarded read must release its pending attachment slot");
+        };
+        assert!(state.transcript_text().is_empty());
+        assert_eq!(state.bottom_pane.effective_attachment_count(), 0);
     }
 
     #[test]

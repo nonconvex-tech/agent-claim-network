@@ -137,22 +137,229 @@ fn startup_welcome_renders_latest_team_service_status() {
 }
 
 #[test]
-fn background_completion_preserves_subagent_owner_and_signal_in_tui_event() {
+fn subagent_background_completion_stays_out_of_main_tui() {
     let mut state = super::TuiState::new();
     state.apply_event(SessionEvent::BackgroundProcessCompleted {
         process_id: "deadbeef".into(),
+        originating_turn_id: Some("turn-child".into()),
+        originating_tool_use_id: Some("toolu-child".into()),
         owner_agent_id: "agent-1".into(),
         owner_root_session_id: "session_1234abcd".into(),
         owner_subagent_id: Some("child-a".into()),
         status: "terminated".into(),
         exit_code: None,
         signal: Some(9),
+        success: false,
     });
 
     let transcript = state.transcript_text();
-    assert!(transcript.contains("owner=child-a"));
-    assert!(transcript.contains("signal 9"));
-    assert!(!transcript.contains("exit unknown"));
+    assert!(!transcript.contains("Background process ID="));
+    assert!(!transcript.contains("owner=child-a"));
+    assert!(!transcript.contains("signal 9"));
+}
+
+#[test]
+fn unassociated_main_background_completion_stays_out_of_tui() {
+    let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::BackgroundProcessCompleted {
+        process_id: "deadbeef".into(),
+        originating_turn_id: None,
+        originating_tool_use_id: None,
+        owner_agent_id: "agent-1".into(),
+        owner_root_session_id: "session_1234abcd".into(),
+        owner_subagent_id: None,
+        status: "finished".into(),
+        exit_code: Some(0),
+        signal: None,
+        success: true,
+    });
+
+    assert!(!state.transcript_text().contains("Background process ID="));
+}
+
+#[test]
+fn main_background_completion_updates_running_code_run_in_live_timeline() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("启动后台任务".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn-background".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallStarted {
+        id: "toolu-background".into(),
+        name: "code_run".into(),
+        summary: r#"tool code_run {"script":"sleep 1"}"#.into(),
+    });
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu-background".into(),
+        summary: "tool code_run process_running".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::ProcessRunning,
+    });
+    assert!(state
+        .transcript_text()
+        .contains("Process running in background"));
+
+    state.apply_event(SessionEvent::BackgroundProcessCompleted {
+        process_id: "deadbeef".into(),
+        originating_turn_id: Some("turn-background".into()),
+        originating_tool_use_id: Some("toolu-background".into()),
+        owner_agent_id: "agent-1".into(),
+        owner_root_session_id: "session_1234abcd".into(),
+        owner_subagent_id: None,
+        status: "finished".into(),
+        exit_code: Some(0),
+        signal: None,
+        success: true,
+    });
+
+    let transcript = state.transcript_text();
+    assert!(transcript.contains("Process exit code: 0"));
+    assert!(!transcript.contains("Process running in background"));
+    assert!(!transcript.contains("Background process ID="));
+    assert!(!state.take_scrollback_rewrite_required());
+}
+
+#[test]
+fn main_background_completion_marks_flushed_history_for_full_reflow() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("启动后台任务".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn-background".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallStarted {
+        id: "toolu-background".into(),
+        name: "code_run".into(),
+        summary: r#"tool code_run {"script":"sleep 1"}"#.into(),
+    });
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu-background".into(),
+        summary: "tool code_run process_running".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::ProcessRunning,
+    });
+    state.apply_event(SessionEvent::AssistantMessageCompleted {
+        text: "任务已转入后台。".into(),
+    });
+    state.apply_event(SessionEvent::TurnCommitted { message_count: 3 });
+    let initial = state.scrollback_lines(96);
+    assert!(lines_plain_text(&initial.lines)
+        .join("\n")
+        .contains("Process running in background"));
+    state.mark_scrollback_flushed(initial.entry_count);
+
+    state.apply_event(SessionEvent::BackgroundProcessCompleted {
+        process_id: "deadbeef".into(),
+        originating_turn_id: Some("turn-background".into()),
+        originating_tool_use_id: Some("toolu-background".into()),
+        owner_agent_id: "agent-1".into(),
+        owner_root_session_id: "session_1234abcd".into(),
+        owner_subagent_id: None,
+        status: "finished".into(),
+        exit_code: Some(7),
+        signal: None,
+        success: false,
+    });
+
+    assert!(state.take_scrollback_rewrite_required());
+    assert_eq!(state.scrollback_lines(96).entry_count, 0);
+    state.reset_flushed_for_hard_clear();
+    let rewritten = lines_plain_text(&state.scrollback_lines(96).lines).join("\n");
+    assert!(rewritten.contains("Process exit code: 7"));
+    assert!(!rewritten.contains("Process running in background"));
+}
+
+#[test]
+fn background_completion_before_tool_result_is_applied_after_running_result_arrives() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("启动后台任务".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn-race".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallStarted {
+        id: "toolu-race".into(),
+        name: "code_run".into(),
+        summary: r#"tool code_run {"script":"sleep 1"}"#.into(),
+    });
+    state.apply_event(SessionEvent::BackgroundProcessCompleted {
+        process_id: "feedface".into(),
+        originating_turn_id: Some("turn-race".into()),
+        originating_tool_use_id: Some("toolu-race".into()),
+        owner_agent_id: "agent-1".into(),
+        owner_root_session_id: "session_1234abcd".into(),
+        owner_subagent_id: None,
+        status: "finished".into(),
+        exit_code: None,
+        signal: Some(15),
+        success: false,
+    });
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu-race".into(),
+        summary: "tool code_run process_running".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::ProcessRunning,
+    });
+
+    let transcript = state.transcript_text();
+    assert!(transcript.contains("Process terminated: signal 15"));
+    assert!(!transcript.contains("Process running in background"));
+}
+
+#[test]
+fn background_completion_does_not_cross_turns_when_tool_use_id_is_reused() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("first".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn_1".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallStarted {
+        id: "toolu_reused".into(),
+        name: "code_run".into(),
+        summary: "tool code_run first".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu_reused".into(),
+        summary: "tool code_run process_running".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::ProcessRunning,
+    });
+    state.apply_event(SessionEvent::TurnCommitted { message_count: 2 });
+
+    state.begin_pending_turn("second".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn_2".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallStarted {
+        id: "toolu_reused".into(),
+        name: "code_run".into(),
+        summary: "tool code_run second".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu_reused".into(),
+        summary: "tool code_run process_running".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::ProcessRunning,
+    });
+
+    state.apply_event(SessionEvent::BackgroundProcessCompleted {
+        process_id: "deadbeef".into(),
+        originating_turn_id: Some("turn_1".into()),
+        originating_tool_use_id: Some("toolu_reused".into()),
+        owner_agent_id: "agent-1".into(),
+        owner_root_session_id: "session_1234abcd".into(),
+        owner_subagent_id: None,
+        status: "finished".into(),
+        exit_code: Some(0),
+        signal: None,
+        success: true,
+    });
+
+    let transcript = state.transcript_text();
+    assert_eq!(transcript.matches("Process exit code: 0").count(), 1);
+    assert_eq!(
+        transcript.matches("Process running in background").count(),
+        1,
+        "turn_2 的同名 tool_use cell 不得被 turn_1 的终态覆盖"
+    );
 }
 
 #[test]
@@ -406,6 +613,13 @@ fn live_region_shows_local_claims_and_last_router_lookup() {
 #[test]
 fn live_region_tracks_recent_acn_contribution() {
     let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::LocalClaimsUpdated { total: 7 });
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu_router".into(),
+        summary: "tool consult_router ok claims=3 disputes=1".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::Completed,
+    });
     state.apply_event(SessionEvent::InboxCompleted {
         processed: 2,
         new_claim_ids: vec!["claim_00000001".parse().unwrap()],
@@ -436,12 +650,11 @@ fn live_region_tracks_recent_acn_contribution() {
         .join("\n");
     assert!(finalize_text.contains("finalize · claims +1 / ~1 / -0 · disputes +0"));
 
-    state.apply_event(SessionEvent::CompactionCompleted {
-        compacted_until: 8,
-        recapped_until: 18,
-        new_claim_ids: vec!["claim_00000004".parse().unwrap()],
-        updated_claim_ids: vec!["claim_00000006".parse().unwrap()],
-        new_dispute_ids: vec!["dispute_00000002".parse().unwrap()],
+    state.apply_event(SessionEvent::CompactionStarted {
+        compact_start_index: 0,
+        compact_end_index: 8,
+        recap_start_index: 0,
+        recap_end_index: 18,
     });
 
     let compact_text = super::inline_live_lines_with_width(&state, 96)
@@ -449,7 +662,11 @@ fn live_region_tracks_recent_acn_contribution() {
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(compact_text.contains("compact · claims +1 / ~1 / -0 · disputes +1"));
+    assert!(!compact_text.contains("finalize · claims"));
+    assert!(!compact_text.contains("compact · claims"));
+    assert!(!compact_text.contains("inbox 2 · claims"));
+    assert!(compact_text.contains("local claims 7"));
+    assert!(compact_text.contains("last router consult claims 3 · disputes 1"));
 }
 
 #[test]
@@ -1168,7 +1385,7 @@ fn slash_command_states_do_not_display_micro_tetris_board() {
     });
     state.apply_event(SessionEvent::InboxStarted);
     let inbox_lines = super::inline_live_lines_with_width(&state, 80);
-    assert!(lines_text(&inbox_lines).contains("Inbox · Syncing updates"));
+    assert!(lines_text(&inbox_lines).contains("Inbox · Syncing updates · 0s"));
     assert!(!micro_tetris_has_cell(&inbox_lines));
 
     state.apply_event(SessionEvent::SessionStarted {
@@ -1181,7 +1398,7 @@ fn slash_command_states_do_not_display_micro_tetris_board() {
     state.apply_event(SessionEvent::FinalizeStarted);
     let finalize_lines = super::inline_live_lines_with_width(&state, 80);
     let finalize_text = lines_text(&finalize_lines);
-    assert!(finalize_text.contains("Finalizing · Committing contribution"));
+    assert!(finalize_text.contains("Finalizing · Committing contribution · 0s"));
     assert!(finalize_text.contains("finalizing session_1234abcd..."));
     assert!(!micro_tetris_has_cell(&finalize_lines));
 }
@@ -1470,7 +1687,7 @@ fn hidden_final_micro_tetris_does_not_force_working_title_on_narrow_width() {
 fn resumed_session_does_not_show_idle_micro_tetris() {
     let mut state = super::TuiState::new();
     state.set_status_notice("Subagent old completed");
-    state.reset_for_resumed_session();
+    state.reset_for_session_switch();
     state.status = SessionRuntimeStatus::Open;
     state.push_historical_turns(&[HistoricalTurn {
         user_text: "旧问题".into(),
@@ -1497,7 +1714,7 @@ fn narrow_live_region_uses_compact_footer_text() {
         .map(|line| line.to_string())
         .collect::<Vec<_>>();
 
-    assert!(lines.iter().any(|line| line == "type /"));
+    assert!(lines.iter().any(|line| line == "session_1234abcd type /"));
     assert!(lines.iter().any(|line| line == "open"));
     assert!(!lines.iter().any(|line| line.contains("Shift+Enter")));
     assert!(!lines.iter().any(|line| line.contains("tok --")));
@@ -1554,24 +1771,79 @@ fn open_footer_prefixes_bold_session_id_when_available() {
 #[test]
 fn running_footer_explains_queue_steer_and_cancel_keys() {
     let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::SessionStarted {
+        session_id: SessionId::from_str("session_1234abcd").unwrap(),
+        agent_id: AgentId::new("agent-a").unwrap(),
+    });
     state.begin_pending_turn("active".into());
 
     assert_eq!(
         super::composer_hint(&state),
-        "Enter queues · Ctrl+Enter steers · Esc recalls queue/cancels · Ctrl+C cancels"
+        "session_1234abcd Enter queues · Ctrl+Enter steers · Esc recalls queue/cancels · Ctrl+C cancels"
     );
 }
 
 #[test]
 fn running_footer_uses_shorter_esc_hint_on_narrow_width() {
     let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::SessionStarted {
+        session_id: SessionId::from_str("session_1234abcd").unwrap(),
+        agent_id: AgentId::new("agent-a").unwrap(),
+    });
     state.begin_pending_turn("active".into());
 
     let lines = super::composer_lines_with_width(&state, 48);
     let footer = lines.last().expect("Footer should render");
 
+    assert!(footer.to_string().starts_with("session_1234abcd "));
     assert!(footer.to_string().contains("Esc recalls"));
     assert!(footer.width() <= 48);
+}
+
+#[test]
+fn session_id_prefixes_footer_in_every_runtime_status() {
+    let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::SessionStarted {
+        session_id: SessionId::from_str("session_1234abcd").unwrap(),
+        agent_id: AgentId::new("agent-a").unwrap(),
+    });
+
+    for status in [
+        SessionRuntimeStatus::Initializing,
+        SessionRuntimeStatus::Open,
+        SessionRuntimeStatus::Error,
+        SessionRuntimeStatus::Running,
+        SessionRuntimeStatus::SyncingInbox,
+        SessionRuntimeStatus::Compacting,
+        SessionRuntimeStatus::Finalizing,
+        SessionRuntimeStatus::Closed,
+    ] {
+        state.status = status;
+        let lines = super::composer_lines_with_width(&state, 120);
+        let footer = lines.last().expect("Footer should render");
+        assert!(
+            footer.to_string().starts_with("session_1234abcd "),
+            "{status:?} footer should retain session id: {}",
+            footer
+        );
+        assert_eq!(footer.spans[0].content.as_ref(), "session_1234abcd");
+        assert!(footer.spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(footer.width() <= 120);
+    }
+
+    state.status = SessionRuntimeStatus::Compacting;
+    let compacting = super::composer_lines_with_width(&state, 120);
+    assert_eq!(
+        compacting.last().map(ToString::to_string).as_deref(),
+        Some("session_1234abcd input will be queued")
+    );
+
+    state.mark_finalize_failed();
+    let finalize_failed = super::composer_lines_with_width(&state, 120);
+    assert_eq!(
+        finalize_failed.last().map(ToString::to_string).as_deref(),
+        Some("session_1234abcd Finalize failed · Ctrl+C quit")
+    );
 }
 
 #[test]
@@ -1586,17 +1858,20 @@ fn slash_menu_lists_matching_commands_and_bolds_first_match() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // 9 条原生命令超过 5 行窗口：只显示前 5 条（字母序），其余靠上下键滚动
+    // 原生命令超过 5 行窗口：只显示前 5 条（字母序），其余靠上下键滚动
     assert!(text.contains("/compact"));
     assert!(text.contains("/copy"));
-    assert!(text.contains("/inbox"));
+    assert!(text.contains("/dream"));
+    assert!(!text.contains("/inbox"));
+    assert!(text.contains("/claim"));
     assert!(!text.contains("/skills"));
+    assert!(text.find("/claim").unwrap() < text.find("/compact").unwrap());
     assert!(text.find("/compact").unwrap() < text.find("/copy").unwrap());
     assert!(text.find("/copy").unwrap() < text.find("/exit").unwrap());
     let compact_span = lines
         .iter()
         .flat_map(|line| line.spans.iter())
-        .find(|span| span.content.starts_with("/compact"))
+        .find(|span| span.content.starts_with("/claim"))
         .expect("First slash command should render");
     assert!(compact_span.style.add_modifier.contains(Modifier::BOLD));
 }
@@ -1625,7 +1900,16 @@ fn slash_menu_puts_skills_first_and_scrolls_window_with_selection() {
     assert!(!text.contains("/inbox"));
 
     // 连续向下移动选中，窗口跟随滚动，末尾的原生命令进入视野
-    for _ in 0..10 {
+    let catalog = super::slash_command::SlashCommandCatalog::with_skills([
+        ("verify", "运行完整验证"),
+        ("tui-smoke-test-with-tmux", "tmux 冒烟测试"),
+    ]);
+    let skills_index = catalog
+        .matching("/")
+        .iter()
+        .position(|entry| entry.command == "/skills")
+        .unwrap();
+    for _ in 0..skills_index {
         assert!(state.select_next_slash_completion());
     }
     let text = super::composer_lines_with_width(&state, 96)
@@ -1882,23 +2166,27 @@ fn help_lists_slash_commands_alphabetically() {
     state.push_help();
 
     let text = state.transcript_text();
+    let claim = text.find("/claim").expect("/claim should render");
     let compact = text.find("/compact").expect("/compact should render");
     let copy = text.find("/copy").expect("/copy should render");
     let exit = text.find("/exit").expect("/exit should render");
     let help = text.find("/help").expect("/help should render");
     let inbox = text.find("/inbox").expect("/inbox should render");
     let mcp = text.find("/mcp").expect("/mcp should render");
+    let new = text.find("/new").expect("/new should render");
     let ps = text.find("/ps").expect("/ps should render");
     let resume = text.find("/resume").expect("/resume should render");
     let skills = text.find("/skills").expect("/skills should render");
     let subagents = text.find("/subagents").expect("/subagents should render");
 
+    assert!(claim < compact);
     assert!(compact < copy);
     assert!(copy < exit);
     assert!(exit < help);
     assert!(help < inbox);
     assert!(inbox < mcp);
-    assert!(mcp < ps);
+    assert!(mcp < new);
+    assert!(new < ps);
     assert!(ps < resume);
     assert!(resume < skills);
     assert!(skills < subagents);
@@ -1966,8 +2254,11 @@ fn slash_commands_are_classified_for_tui_loop() {
     let catalog = super::slash_command::SlashCommandCatalog::default();
     let classify = |raw: &str| super::classify_input(raw, &catalog);
     assert_eq!(classify("/help"), super::InputAction::Help);
+    assert_eq!(classify("/dream"), super::InputAction::Dream);
+    assert_eq!(classify("/claim"), super::InputAction::Claim);
     assert_eq!(classify("/inbox"), super::InputAction::Inbox);
     assert_eq!(classify("/mcp"), super::InputAction::Mcp);
+    assert_eq!(classify("/new"), super::InputAction::New);
     assert_eq!(classify("/ps"), super::InputAction::Ps);
     assert_eq!(classify("/skills"), super::InputAction::Skills);
     assert_eq!(classify("/subagents"), super::InputAction::Subagents);
@@ -2329,7 +2620,7 @@ fn resume_reset_drops_temporary_command_echo_before_restored_history() {
     state.push_command_echo("/resume".into());
     state.push_system("Loading resumable sessions...");
 
-    state.reset_for_resumed_session();
+    state.reset_for_session_switch();
     state.session_id = Some("session_2222bbbb".into());
     state.push_historical_turns(&[HistoricalTurn {
         user_text: "恢复的用户消息".into(),
@@ -2347,9 +2638,118 @@ fn resume_reset_drops_temporary_command_echo_before_restored_history() {
 }
 
 #[test]
+fn resume_inbox_failure_warning_has_blank_line_on_both_sides() {
+    let mut state = super::TuiState::new();
+    state.push_system("history tail");
+    state.push_resume_inbox_notices(vec![SessionEvent::Warning {
+        message: "Inbox internalization failed. This session started without applying some pending updates. Run /inbox to retry.".into(),
+    }]);
+    state.apply_event(SessionEvent::StatusChanged {
+        status: SessionRuntimeStatus::Open,
+    });
+    state.push_system("next entry");
+
+    let transcript = state.transcript_text();
+    let lines = transcript.lines().collect::<Vec<_>>();
+    let warning_index = lines
+        .iter()
+        .position(|line| line.contains("Warning: Inbox internalization failed."))
+        .expect("Resume inbox warning should render");
+    assert!(lines[warning_index.saturating_sub(1)].trim().is_empty());
+    assert!(lines
+        .get(warning_index.saturating_add(1))
+        .is_some_and(|line| line.trim().is_empty()));
+    assert_eq!(state.status, SessionRuntimeStatus::Open);
+}
+
+#[test]
+fn direct_resume_startup_warning_follows_inbox_and_precedes_queued_input() {
+    let mut state = super::TuiState::new();
+    state.push_system("Inbox completed: processed=0");
+    state.finish_resume_inbox_with_warnings(vec![
+        "Warning: MCP server broken-startup failed: connection closed".into(),
+    ]);
+    state.push_command_echo("QUEUED-DIRECT-731".into());
+
+    let lines = state
+        .transcript_text()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let inbox_index = lines
+        .iter()
+        .position(|line| line.contains("Inbox completed: processed=0"))
+        .expect("Inbox completion should render");
+    let warning_index = lines
+        .iter()
+        .position(|line| line.contains("Warning: MCP server broken-startup failed"))
+        .expect("deferred startup warning should render");
+    let queued_index = lines
+        .iter()
+        .position(|line| line.contains("QUEUED-DIRECT-731"))
+        .expect("queued input should render");
+
+    assert_eq!(warning_index, inbox_index + 2);
+    assert_eq!(queued_index, warning_index + 2);
+    assert!(lines[inbox_index + 1].trim().is_empty());
+    assert!(lines[warning_index + 1].trim().is_empty());
+    assert_eq!(state.status, SessionRuntimeStatus::Open);
+}
+
+#[test]
+fn session_switch_reset_preserves_early_interaction_generation() {
+    let mut state = super::TuiState::new();
+    state.bump_interaction_generation();
+
+    state.reset_for_session_switch();
+
+    assert_eq!(state.interaction_generation(), 1);
+}
+
+#[test]
+fn session_switch_reset_clears_session_projection_and_keeps_process_context() {
+    let mut state = super::TuiState::new();
+    state.set_workspace_context("/workspace/example".into(), "feature/example".into());
+    state.apply_event(SessionEvent::SessionStarted {
+        session_id: SessionId::from_str("session_1111aaaa").unwrap(),
+        agent_id: AgentId::new("agent-a").unwrap(),
+    });
+    state.apply_event(SessionEvent::ContextUsageUpdated {
+        used_tokens: 136_000,
+    });
+    state.apply_event(SessionEvent::LocalClaimsUpdated { total: 9 });
+    state.apply_event(SessionEvent::InboxCompleted {
+        processed: 1,
+        new_claim_ids: vec!["claim_00000001".parse().unwrap()],
+        updated_claim_ids: vec![],
+        new_dispute_ids: vec![],
+        deprecated_claim_ids: vec![],
+    });
+    state.push_system("old session only");
+    state.queue_pending_turn("queued for target");
+    state.open_process_panel();
+
+    state.reset_for_session_switch();
+
+    assert!(state.transcript_text().is_empty());
+    assert_eq!(state.context_label(), "0k/200k");
+    assert_eq!(state.network_snapshot(), &Default::default());
+    assert!(!state.process_panel_visible());
+    assert_eq!(state.workspace_label(), "/workspace/example");
+    assert_eq!(state.branch_label(), "feature/example");
+    assert_eq!(
+        state
+            .pop_queued_turn()
+            .map(|input| input.command_text().to_string()),
+        Some("queued for target".into())
+    );
+}
+
+#[test]
 fn journal_timeline_replay_renders_status_steer_and_tool_state() {
     let mut state = super::TuiState::new();
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "恢复的用户消息".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("半截回复".into()),
@@ -2370,6 +2770,7 @@ fn journal_timeline_replay_renders_status_steer_and_tool_state() {
             output_preview: Some(r#"{"bytes":12}"#.into()),
             output_truncated: false,
             file_change: None,
+            background_completion: None,
         }],
         timeline_items: Vec::new(),
         user_steers: vec!["换个方向".into()],
@@ -2387,9 +2788,56 @@ fn journal_timeline_replay_renders_status_steer_and_tool_state() {
 }
 
 #[test]
+fn journal_timeline_replay_applies_background_completion_projection() {
+    let mut state = super::TuiState::new();
+    state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_background".into()),
+        user_text: "启动后台任务".into(),
+        canonical_user_content_hash: None,
+        assistant_text: Some("已放到后台。".into()),
+        assistant_completed: true,
+        status: Some(TurnJournalStatus::Committed),
+        tool_calls: vec![TurnJournalToolCall {
+            tool_use_id: "toolu_background".into(),
+            name: "code_run".into(),
+            started_summary: "tool code_run".into(),
+            input_preview: r#"{"script":"sleep 1"}"#.into(),
+            input_truncated: false,
+            latest_progress: None,
+            completed_summary: Some("tool code_run process_running".into()),
+            interrupted_summary: None,
+            skipped_summary: None,
+            skip_reason: None,
+            outcome: Some(ToolExecutionOutcome::ProcessRunning),
+            output_preview: Some(r#"{"process_id":"deadbeef"}"#.into()),
+            output_truncated: false,
+            file_change: None,
+            background_completion: Some(crate::session::TurnJournalBackgroundProcessCompletion {
+                process_id: "deadbeef".into(),
+                instance_id: 7,
+                status: "finished".into(),
+                exit_code: Some(0),
+                signal: None,
+                success: true,
+            }),
+        }],
+        timeline_items: Vec::new(),
+        user_steers: Vec::new(),
+        recovery_notice: None,
+        turn_status_detail: None,
+    }]);
+
+    let text = state.transcript_text();
+    assert!(text.contains("Process exit code: 0"));
+    assert!(!text.contains("Process running in background"));
+    assert!(!text.contains("Background process ID="));
+}
+
+#[test]
 fn journal_timeline_replay_finalizes_partial_assistant_before_status_lines() {
     let mut state = super::TuiState::new();
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "恢复的用户消息".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("半截回复".into()),
@@ -2418,6 +2866,7 @@ fn journal_timeline_replay_finalizes_partial_assistant_before_status_lines() {
 fn resumed_fallback_turn_uses_persisted_exhausted_or_interrupted_detail() {
     let mut exhausted = super::TuiState::new();
     exhausted.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "question".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("partial".into()),
@@ -2440,6 +2889,7 @@ fn resumed_fallback_turn_uses_persisted_exhausted_or_interrupted_detail() {
 
     let mut interrupted = super::TuiState::new();
     interrupted.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_2".into()),
         user_text: "question".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("partial".into()),
@@ -2467,6 +2917,7 @@ fn resumed_fallback_turn_uses_persisted_exhausted_or_interrupted_detail() {
 fn journal_timeline_replay_renders_recovery_notice_explicitly() {
     let mut state = super::TuiState::new();
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "恢复请求".into(),
         canonical_user_content_hash: None,
         assistant_text: None,
@@ -2491,6 +2942,7 @@ fn journal_timeline_replay_renders_recovery_notice_explicitly() {
 fn committed_journal_timeline_renders_tools_before_final_assistant() {
     let mut state = super::TuiState::new();
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "运行工具".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("最终回复".into()),
@@ -2511,6 +2963,7 @@ fn committed_journal_timeline_renders_tools_before_final_assistant() {
             output_preview: Some(r#"{"bytes":12}"#.into()),
             output_truncated: false,
             file_change: None,
+            background_completion: None,
         }],
         timeline_items: Vec::new(),
         user_steers: Vec::new(),
@@ -2542,8 +2995,10 @@ fn journal_timeline_replay_preserves_assistant_tool_assistant_order() {
         output_preview: Some(r#"{"bytes":12}"#.into()),
         output_truncated: false,
         file_change: None,
+        background_completion: None,
     };
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "运行工具".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("我先读一下。最终回复".into()),
@@ -2590,7 +3045,7 @@ fn inbox_events_render_status_summary() {
         .any(|line| line.to_string().contains("syncing inbox")));
     assert!(super::inline_live_lines_with_width(&state, 80)
         .iter()
-        .any(|line| line.to_string().contains("Inbox · Syncing updates")));
+        .any(|line| line.to_string().contains("Inbox · Syncing updates · 0s")));
 
     state.apply_event(SessionEvent::InboxCompleted {
         processed: 2,
@@ -2608,12 +3063,51 @@ fn inbox_events_render_status_summary() {
 }
 
 #[test]
+fn syncing_inbox_live_box_starts_with_activity_then_network_snapshot() {
+    let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::LocalClaimsUpdated { total: 0 });
+    state.apply_event(SessionEvent::StatusChanged {
+        status: SessionRuntimeStatus::SyncingInbox,
+    });
+    state.apply_event(SessionEvent::InboxStarted);
+
+    let lines = lines_plain_text(&super::inline_live_lines_with_width(&state, 80));
+    let top_index = lines
+        .iter()
+        .position(|line| line.contains("Inbox · Syncing updates · 0s"))
+        .expect("Inbox live box title should render");
+    let bottom_index = lines[top_index..]
+        .iter()
+        .position(|line| line.trim_start().starts_with('└'))
+        .map(|offset| top_index + offset)
+        .expect("Inbox live box bottom border should render");
+    let content = lines[top_index.saturating_add(1)..bottom_index]
+        .iter()
+        .map(|line| {
+            line.trim_matches(|ch: char| ch == '┆' || ch.is_whitespace())
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(content, vec!["syncing inbox...", "local claims 0"]);
+}
+
+#[test]
 fn multiline_compact_like_input_is_submitted_as_plain_input() {
     let input = "/compact\n继续说明";
 
     assert_eq!(
         super::classify_input(input, &Default::default()),
         super::InputAction::Send(input.into())
+    );
+}
+
+#[test]
+fn recap_enqueue_is_silent_on_success_and_uses_fixed_warning_on_failure() {
+    assert_eq!(super::app::recap_enqueue_warning(&Ok(())), None);
+    assert_eq!(
+        super::app::recap_enqueue_warning(&Err(anyhow::anyhow!("unavailable"))),
+        Some("Background recap could not be queued and will retry later.")
     );
 }
 
@@ -2645,7 +3139,9 @@ fn compaction_progress_is_visible() {
     assert_eq!(state.status_label(), "compacting");
     assert!(super::inline_live_lines_with_width(&state, 80)
         .iter()
-        .any(|line| line.to_string().contains("Compacting · Session history")));
+        .any(|line| line
+            .to_string()
+            .contains("Compacting · Session history · 0s")));
     let compacting_text = super::inline_live_lines_with_width(&state, 80)
         .into_iter()
         .map(|line| line.to_string())
@@ -2657,13 +3153,7 @@ fn compaction_progress_is_visible() {
     assert!(!compacting_text.contains("compacting session"));
     assert!(!state.transcript_text().contains("compaction started"));
 
-    state.apply_event(SessionEvent::CompactionCompleted {
-        compacted_until: 2,
-        recapped_until: 4,
-        new_claim_ids: vec!["claim_00000001".parse().unwrap()],
-        updated_claim_ids: vec![],
-        new_dispute_ids: vec![],
-    });
+    state.apply_event(SessionEvent::CompactionCompleted { compacted_until: 2 });
     assert_eq!(state.status, SessionRuntimeStatus::Compacting);
     assert!(!state.transcript_text().contains("compaction completed"));
 
@@ -2672,6 +3162,148 @@ fn compaction_progress_is_visible() {
     });
     assert_eq!(state.status, SessionRuntimeStatus::Error);
     assert!(state.transcript_text().contains("Compaction failed: boom"));
+}
+
+#[test]
+fn repeated_compaction_failures_render_actionable_messages_without_generic_prefixes() {
+    let mut manual = super::TuiState::new();
+    let manual_message =
+        "Compaction failed repeatedly. You can run /compact to try again or start a new session.";
+    manual.apply_event(SessionEvent::CompactionFailed {
+        error: manual_message.into(),
+    });
+    assert!(manual.transcript_text().contains(manual_message));
+    assert!(!manual
+        .transcript_text()
+        .contains("Compaction failed: Compaction failed repeatedly."));
+
+    let mut automatic = super::TuiState::new();
+    automatic.begin_pending_turn("continue".into());
+    let automatic_message = "Context compaction failed: the generated summary exceeded 40,000 characters after 2 attempts. Run /compact to retry.";
+    automatic.fail_running_turn(automatic_message);
+    assert!(automatic.transcript_text().contains(automatic_message));
+    assert!(!automatic
+        .transcript_text()
+        .contains("Turn failed: Context compaction failed:"));
+}
+
+#[test]
+fn manual_compaction_warning_and_error_keep_single_gaps_across_scrollback() {
+    let mut state = super::TuiState::new();
+    state.push_command_echo("/compact".into());
+
+    let command = state.scrollback_lines(120);
+    let mut rendered = lines_plain_text(&command.lines);
+    state.mark_scrollback_flushed(command.entry_count);
+
+    state.apply_event(SessionEvent::Warning {
+        message: "compaction summary JSON invalid, retrying (1/1): summary too long".into(),
+    });
+    let warning = state.scrollback_lines(120);
+    rendered.extend(lines_plain_text(&warning.lines));
+    state.mark_scrollback_flushed(warning.entry_count);
+
+    state.apply_event(SessionEvent::CompactionFailed {
+        error:
+            "Compaction failed repeatedly. You can run /compact to try again or start a new session."
+                .into(),
+    });
+    rendered.extend(lines_plain_text(&state.scrollback_lines(120).lines));
+
+    let command_index = rendered
+        .iter()
+        .position(|line| line.contains("› /compact"))
+        .expect("compact command echo");
+    let warning_index = rendered
+        .iter()
+        .position(|line| line.contains("Warning: compaction summary JSON invalid"))
+        .expect("compaction retry warning");
+    let error_index = rendered
+        .iter()
+        .position(|line| line.contains("Error Compaction failed repeatedly"))
+        .expect("compaction failure");
+
+    assert_eq!(
+        blank_lines_between(&rendered, command_index, warning_index),
+        1
+    );
+    assert_eq!(
+        blank_lines_between(&rendered, warning_index, error_index),
+        1
+    );
+}
+
+#[test]
+fn automatic_compaction_warning_keeps_gap_before_assistant_across_scrollback() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("请继续".into());
+
+    let user = state.scrollback_lines(120);
+    let mut rendered = lines_plain_text(&user.lines);
+    state.mark_scrollback_flushed(user.entry_count);
+
+    state.apply_event(SessionEvent::Warning {
+        message: "Automatic compaction failed after 2 attempts; continuing with full history."
+            .into(),
+    });
+
+    let warning_frame = lines_plain_text(&super::inline_live_lines_with_width(&state, 120));
+    assert!(warning_frame
+        .iter()
+        .any(|line| line.contains("Warning: Automatic compaction failed after 2 attempts")));
+
+    state.apply_event(SessionEvent::AssistantMessageCompleted {
+        text: "RAW_FALLBACK_OK".into(),
+    });
+
+    let live = lines_plain_text(&super::inline_live_lines_with_width(&state, 120));
+    assert!(live
+        .iter()
+        .any(|line| line.contains("Warning: Automatic compaction failed after 2 attempts")));
+    assert!(live.iter().any(|line| line.contains("RAW_FALLBACK_OK")));
+
+    let timeline = lines_plain_text(&state.active_assistant_lines(120));
+    let timeline_warning_index = timeline
+        .iter()
+        .position(|line| line.contains("Warning: Automatic compaction failed after 2 attempts"))
+        .expect("timeline automatic compaction warning");
+    let timeline_assistant_index = timeline
+        .iter()
+        .position(|line| line.contains("RAW_FALLBACK_OK"))
+        .expect("timeline Assistant response");
+    assert_eq!(
+        blank_lines_between(&timeline, timeline_warning_index, timeline_assistant_index),
+        1,
+        "streaming Assistant 必须与 live Warning 保持一行间隔"
+    );
+
+    state.apply_event(SessionEvent::TurnCommitted { message_count: 2 });
+    rendered.extend(lines_plain_text(&state.scrollback_lines(120).lines));
+
+    let warning_index = rendered
+        .iter()
+        .position(|line| line.contains("Automatic compaction failed after 2 attempts"))
+        .expect("automatic compaction warning");
+    let assistant_index = rendered
+        .iter()
+        .position(|line| line.contains("RAW_FALLBACK_OK"))
+        .expect("assistant response");
+
+    assert_eq!(
+        blank_lines_between(&rendered, warning_index, assistant_index),
+        1
+    );
+    assert_eq!(
+        rendered
+            .iter()
+            .filter(|line| line.contains("Warning: Automatic compaction failed after 2 attempts"))
+            .count(),
+        1,
+        "提交后 Warning 只能写入一次 scrollback"
+    );
+    assert!(!rendered
+        .iter()
+        .any(|line| line.contains("No context was discarded.")));
 }
 
 #[test]
@@ -2884,8 +3516,10 @@ fn resumed_skipped_tool_does_not_degrade_to_journal_replay_failure() {
         output_preview: None,
         output_truncated: false,
         file_change: None,
+        background_completion: None,
     };
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "读取文件".into(),
         canonical_user_content_hash: None,
         assistant_text: None,
@@ -3677,6 +4311,130 @@ fn active_assistant_delta_stays_in_inline_live_region_until_completed() {
 }
 
 #[test]
+fn request_size_warning_keeps_single_gap_before_thinking_activity() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("inspect oversized media".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn_413_thinking".into(),
+    });
+    state.apply_event(SessionEvent::UserMessageAccepted {
+        text: "inspect oversized media".into(),
+    });
+    state.apply_event(SessionEvent::Warning {
+        message: "上游拒绝了过大的请求；已从上下文中移除图片 / PDF 并重试。".into(),
+    });
+
+    let live_lines = lines_plain_text(&state.active_assistant_lines(96));
+    let warning_index = live_lines
+        .iter()
+        .position(|line| line.contains("Warning: 上游拒绝了过大的请求"))
+        .expect("413 recovery warning");
+    let thinking_index = live_lines
+        .iter()
+        .position(|line| line.contains("thinking..."))
+        .expect("retry activity");
+    assert_eq!(
+        blank_lines_between(&live_lines, warning_index, thinking_index),
+        1,
+        "413 recovery warning 与 thinking activity 之间应恰好保留一行空行:\n{}",
+        live_lines.join("\n")
+    );
+}
+
+#[test]
+fn discarded_assistant_output_does_not_survive_media_recovery_tool_response() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("inspect image".into());
+    state.apply_event(SessionEvent::TurnStarted {
+        turn_id: "turn_413".into(),
+    });
+    state.apply_event(SessionEvent::UserMessageAccepted {
+        text: "inspect image".into(),
+    });
+    state.apply_event(SessionEvent::AssistantTextDelta {
+        text: "ghost partial".into(),
+    });
+    state.apply_event(SessionEvent::AssistantOutputDiscarded);
+    state.apply_event(SessionEvent::Warning {
+        message: "上游拒绝了过大的请求；已从上下文中移除图片 / PDF 并重试。".into(),
+    });
+    state.apply_event(SessionEvent::ToolCallStarted {
+        id: "toolu_after_413".into(),
+        name: "working_note".into(),
+        summary: "记录恢复进度".into(),
+    });
+
+    let live_lines = lines_plain_text(&state.active_assistant_lines(96));
+    let warning_index = live_lines
+        .iter()
+        .position(|line| line.contains("Warning: 上游拒绝了过大的请求"))
+        .expect("413 recovery warning");
+    let tool_index = live_lines
+        .iter()
+        .position(|line| line.contains("Calling working_note"))
+        .expect("tool call after 413 recovery");
+    assert_eq!(
+        blank_lines_between(&live_lines, warning_index, tool_index),
+        1,
+        "413 recovery warning 与后续工具调用之间应恰好保留一行空行:\n{}",
+        live_lines.join("\n")
+    );
+
+    state.apply_event(SessionEvent::ToolCallCompleted {
+        id: "toolu_after_413".into(),
+        summary: "tool working_note ok".into(),
+        file_change: None,
+        outcome: ToolExecutionOutcome::Completed,
+    });
+    state.apply_event(SessionEvent::TurnCommitted { message_count: 3 });
+
+    let committed_lines = lines_plain_text(&super::history_render_lines_with_width(&state, 96));
+    let committed_warning_index = committed_lines
+        .iter()
+        .position(|line| line.contains("Warning: 上游拒绝了过大的请求"))
+        .expect("committed 413 recovery warning");
+    let committed_tool_index = committed_lines
+        .iter()
+        .position(|line| line.contains("Called working_note"))
+        .expect("committed tool call after 413 recovery");
+    assert_eq!(
+        blank_lines_between(
+            &committed_lines,
+            committed_warning_index,
+            committed_tool_index
+        ),
+        1,
+        "提交后的 413 recovery warning 与工具调用之间应恰好保留一行空行:\n{}",
+        committed_lines.join("\n")
+    );
+
+    let transcript = state.transcript_text();
+    assert!(!transcript.contains("ghost partial"));
+    assert!(
+        transcript.contains("Warning: 上游拒绝了过大的请求；已从上下文中移除图片 / PDF 并重试。")
+    );
+}
+
+#[test]
+fn discarded_assistant_output_keeps_the_last_accepted_prefix() {
+    let mut state = super::TuiState::new();
+    state.begin_pending_turn("continue response".into());
+    state.apply_event(SessionEvent::AssistantTextDelta {
+        text: "kept prefix".into(),
+    });
+    state.apply_event(SessionEvent::AssistantOutputAccepted);
+    state.apply_event(SessionEvent::AssistantTextDelta {
+        text: " ghost suffix".into(),
+    });
+
+    state.apply_event(SessionEvent::AssistantOutputDiscarded);
+
+    let transcript = state.transcript_text();
+    assert!(transcript.contains("kept prefix"));
+    assert!(!transcript.contains("ghost suffix"));
+}
+
+#[test]
 fn running_live_box_uses_configured_visual_row_limit() {
     let mut state = super::TuiState::new();
     state.apply_event(SessionEvent::StatusChanged {
@@ -3709,23 +4467,23 @@ fn configured_visual_row_limit_applies_to_every_live_box_status() {
     let cases = [
         (
             SessionRuntimeStatus::Initializing,
-            "Initializing · Syncing inbox",
+            "Initializing · Syncing inbox · 0s",
         ),
         (
             SessionRuntimeStatus::Running,
-            "Working · Streaming response",
+            "Working · Streaming response · 0s",
         ),
         (
             SessionRuntimeStatus::SyncingInbox,
-            "Inbox · Syncing updates",
+            "Inbox · Syncing updates · 0s",
         ),
         (
             SessionRuntimeStatus::Compacting,
-            "Compacting · Session history",
+            "Compacting · Session history · 0s",
         ),
         (
             SessionRuntimeStatus::Finalizing,
-            "Finalizing · Committing contribution",
+            "Finalizing · Committing contribution · 0s",
         ),
         (SessionRuntimeStatus::Open, "Idle"),
         (SessionRuntimeStatus::Error, "Attention · Last turn failed"),
@@ -3734,6 +4492,12 @@ fn configured_visual_row_limit_applies_to_every_live_box_status() {
 
     for (status, title) in cases {
         let mut state = super::TuiState::new();
+        if status == SessionRuntimeStatus::Error {
+            state.apply_event(SessionEvent::SessionStarted {
+                session_id: crate::claim::SessionId::from_str("session_1234abcd").unwrap(),
+                agent_id: crate::claim::AgentId::new("agent-a").unwrap(),
+            });
+        }
         state.begin_pending_turn("验证所有虚线框状态".into());
         state.apply_event(SessionEvent::AssistantTextDelta {
             text: (1..=12)
@@ -3754,6 +4518,44 @@ fn configured_visual_row_limit_applies_to_every_live_box_status() {
         );
         assert!(live.join("\n").contains("status line 12"));
     }
+}
+
+#[test]
+fn startup_failure_without_session_shows_recovery_commands() {
+    let mut state = super::TuiState::new();
+    state.apply_event(SessionEvent::StartupProgress {
+        label: "preparing session prompt...".into(),
+    });
+    state.apply_event(SessionEvent::LocalClaimsUpdated { total: 0 });
+    state.apply_event(SessionEvent::StatusChanged {
+        status: SessionRuntimeStatus::Error,
+    });
+    state.push_startup_error(
+        "Session startup failed:\n读取 ACN.md 失败\n\nNo active session.\nUse /new to try again, /resume to open an existing session,\nor /exit to quit.",
+    );
+
+    let live_lines = lines_plain_text(&super::inline_live_lines_with_width(&state, 96));
+    let live = live_lines.join("\n");
+    assert!(live.contains("Attention · Session startup failed"));
+    assert!(live.contains("No active session · /new · /resume · /help · /exit"));
+    assert!(!live.contains("preparing session prompt..."));
+    assert_eq!(
+        live_box_content_line_count(&live_lines, "Attention · Session startup failed"),
+        1,
+        "启动失败框内只保留 local claims"
+    );
+    assert_eq!(
+        super::composer_hint(&state),
+        "No active session · /new · /resume · /help · /exit"
+    );
+
+    state.push_help();
+    let after_help = lines_plain_text(&super::inline_live_lines_with_width(&state, 96));
+    assert_eq!(
+        live_box_content_line_count(&after_help, "Attention · Session startup failed"),
+        1,
+        "/help 后启动失败框内不应增加空行"
+    );
 }
 
 #[test]
@@ -5457,6 +6259,7 @@ fn resumed_journal_timeline_renders_file_diff() {
     )
     .expect("需产出 diff");
     state.push_historical_timeline_turns(&[HistoricalTimelineTurn {
+        turn_id: Some("turn_1".into()),
         user_text: "改文件".into(),
         canonical_user_content_hash: None,
         assistant_text: Some("改完了".into()),
@@ -5477,6 +6280,7 @@ fn resumed_journal_timeline_renders_file_diff() {
             output_preview: Some(r#"{"ok":true}"#.into()),
             output_truncated: false,
             file_change: Some(change),
+            background_completion: None,
         }],
         timeline_items: Vec::new(),
         user_steers: Vec::new(),

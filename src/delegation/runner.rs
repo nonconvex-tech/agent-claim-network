@@ -18,6 +18,7 @@ use super::types::{
     DelegationCreateRequest, DelegationId, DelegationMetadata, DelegationResult, DelegationStatus,
     DelegationSteering, DelegationSummary, DelegationTranscriptEntry, DelegationUpdate,
 };
+use crate::api::ProviderRuntimeFallbackScope;
 use crate::claim::SessionId;
 use crate::config::{
     DEFAULT_SESSION_DELEGATION_MAX_CONCURRENT,
@@ -25,6 +26,7 @@ use crate::config::{
     DEFAULT_SESSION_DELEGATION_WAIT_MAX_TIMEOUT_SECS,
     DEFAULT_SESSION_DELEGATION_WAIT_MIN_TIMEOUT_SECS, DEFAULT_SESSION_DELEGATION_WALL_TIMEOUT_SECS,
 };
+use crate::session::SessionRuntimeLease;
 
 const INITIAL_STEERING_READ_LIMIT: usize = 64;
 
@@ -68,6 +70,13 @@ impl Default for DelegationRunnerConfig {
 pub struct DelegationExecutionContext {
     pub metadata: DelegationMetadata,
     pub initial_steering: Vec<DelegationSteering>,
+    pub(crate) runtime_fallback_scope: ProviderRuntimeFallbackScope,
+}
+
+impl DelegationExecutionContext {
+    pub(crate) fn runtime_fallback_scope(&self) -> ProviderRuntimeFallbackScope {
+        self.runtime_fallback_scope.clone()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,11 +102,75 @@ impl DelegationExecutionError {
 
 #[async_trait]
 pub trait DelegationExecutor: Send + Sync {
+    /// 在任务执行前建立只属于该 delegation 的运行期 checkpoint。
+    async fn begin_task(
+        &self,
+        _context: &DelegationExecutionContext,
+    ) -> Result<(), DelegationExecutionError> {
+        Ok(())
+    }
+
     async fn execute(
         &self,
         context: DelegationExecutionContext,
         progress: DelegationProgressSink,
     ) -> Result<DelegationExecutionOutcome, DelegationExecutionError>;
+
+    /// 只有 executor 成功且权威 terminal result 已落盘时 `committed=true`。
+    async fn finish_task(
+        &self,
+        _context: &DelegationExecutionContext,
+        _committed: bool,
+    ) -> Result<(), DelegationExecutionError> {
+        Ok(())
+    }
+}
+
+struct DelegationTaskCheckpointOnDrop {
+    executor: Arc<dyn DelegationExecutor>,
+    context: DelegationExecutionContext,
+    armed: bool,
+}
+
+impl DelegationTaskCheckpointOnDrop {
+    fn new(executor: Arc<dyn DelegationExecutor>, context: DelegationExecutionContext) -> Self {
+        Self {
+            executor,
+            context,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DelegationTaskCheckpointOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            log::warn!(
+                target: "delegation_runner",
+                "delegation {} dropped without Tokio runtime; task checkpoint cannot roll back",
+                self.context.metadata.id
+            );
+            return;
+        };
+        let executor = Arc::clone(&self.executor);
+        let context = self.context.clone();
+        runtime.spawn(async move {
+            if let Err(error) = executor.finish_task(&context, false).await {
+                log::warn!(
+                    target: "delegation_runner",
+                    "delegation {} drop 后回滚 task checkpoint 失败: {error}",
+                    context.metadata.id
+                );
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -222,6 +295,10 @@ struct DelegationRunnerInner {
     activity: DelegationActivityHub,
     state: tokio::sync::Mutex<RunnerState>,
     pump_lock: tokio::sync::Mutex<()>,
+    fallback_root: tokio::sync::RwLock<ProviderRuntimeFallbackScope>,
+    /// TUI 退出时 subagent 可能已脱离 parent turn 继续运行；只要 runner
+    /// 仍有队列或执行 task，就必须阻止另一进程恢复同一 session。
+    runtime_lease: tokio::sync::RwLock<Option<SessionRuntimeLease>>,
 }
 
 #[derive(Default)]
@@ -255,6 +332,8 @@ impl DelegationRunner {
                 activity: DelegationActivityHub::new(),
                 state: tokio::sync::Mutex::new(RunnerState::default()),
                 pump_lock: tokio::sync::Mutex::new(()),
+                fallback_root: tokio::sync::RwLock::new(ProviderRuntimeFallbackScope::new_root()),
+                runtime_lease: tokio::sync::RwLock::new(None),
             }),
         })
     }
@@ -269,6 +348,14 @@ impl DelegationRunner {
 
     pub fn subscribe_activity(&self) -> watch::Receiver<u64> {
         self.inner.activity.subscribe()
+    }
+
+    pub(crate) async fn bind_fallback_root(&self, root: ProviderRuntimeFallbackScope) {
+        *self.inner.fallback_root.write().await = root;
+    }
+
+    pub(crate) async fn bind_runtime_lease(&self, runtime_lease: SessionRuntimeLease) {
+        *self.inner.runtime_lease.write().await = Some(runtime_lease);
     }
 
     pub async fn create(
@@ -443,19 +530,22 @@ impl DelegationRunner {
 
     #[cfg(test)]
     async fn wait_until_idle(&self) {
-        for _ in 0..200usize {
-            let idle = {
-                let state = self.inner.state.lock().await;
-                state.queued.is_empty()
-                    && state.starting == 0
-                    && state.running.values().all(JoinHandle::is_finished)
-            };
-            if idle {
-                return;
+        time::timeout(Duration::from_secs(10), async {
+            loop {
+                let idle = {
+                    let state = self.inner.state.lock().await;
+                    state.queued.is_empty()
+                        && state.starting == 0
+                        && state.running.values().all(JoinHandle::is_finished)
+                };
+                if idle {
+                    return;
+                }
+                time::sleep(Duration::from_millis(10)).await;
             }
-            time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("delegation runner did not become idle");
+        })
+        .await
+        .expect("delegation runner should become idle");
     }
 }
 
@@ -650,12 +740,26 @@ impl DelegationRunnerInner {
         let context = DelegationExecutionContext {
             metadata,
             initial_steering,
+            runtime_fallback_scope: self.fallback_root.read().await.new_child(),
         };
-        let executed = time::timeout(
-            self.config.wall_timeout,
-            self.executor.execute(context, progress),
-        )
-        .await;
+        let (executed, mut task_checkpoint_guard) = match self.executor.begin_task(&context).await {
+            Ok(()) => {
+                let guard = DelegationTaskCheckpointOnDrop::new(
+                    Arc::clone(&self.executor),
+                    context.clone(),
+                );
+                (
+                    time::timeout(
+                        self.config.wall_timeout,
+                        self.executor.execute(context.clone(), progress),
+                    )
+                    .await,
+                    Some(guard),
+                )
+            }
+            Err(error) => (Ok(Err(error)), None),
+        };
+        let execution_succeeded = matches!(&executed, Ok(Ok(_)));
         let now = Utc::now();
         let result = match executed {
             Ok(Ok(outcome)) => DelegationResult {
@@ -686,13 +790,31 @@ impl DelegationRunnerInner {
                 completed_at: now,
             },
         };
-        if let Err(err) = self.store.complete(&id, result).await {
-            log::warn!(
-                target: "delegation_runner",
-                "delegation 完成状态落盘失败 id={id}: {err:#}"
-            );
-        } else {
-            self.activity.publish();
+        let terminal_persisted = match self.store.complete(&id, result).await {
+            Ok(_) => {
+                self.activity.publish();
+                true
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "delegation_runner",
+                    "delegation 完成状态落盘失败 id={id}: {err:#}"
+                );
+                false
+            }
+        };
+        if let Some(guard) = task_checkpoint_guard.as_mut() {
+            if let Err(error) = self
+                .executor
+                .finish_task(&context, execution_succeeded && terminal_persisted)
+                .await
+            {
+                log::warn!(
+                    target: "delegation_runner",
+                    "delegation task checkpoint 收束失败 id={id}: {error}"
+                );
+            }
+            guard.disarm();
         }
     }
 }
@@ -704,6 +826,26 @@ mod tests {
 
     use super::*;
     use crate::claim::{AgentId, SessionId};
+
+    const TEST_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn wait_for_status(
+        runner: &DelegationRunner,
+        id: &DelegationId,
+        expected: DelegationStatus,
+    ) -> DelegationMetadata {
+        time::timeout(TEST_EVENT_TIMEOUT, async {
+            loop {
+                let metadata = runner.store().load(id).await.expect("load delegation");
+                if metadata.status == expected || metadata.status.is_terminal() {
+                    return metadata;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("delegation {id} should reach {expected:?}"))
+    }
 
     struct RecordingExecutor {
         active: Arc<AtomicUsize>,
@@ -772,6 +914,46 @@ mod tests {
         }
     }
 
+    struct LifecycleRecordingExecutor {
+        store: DelegationStore,
+        observations: Arc<std::sync::Mutex<Vec<(bool, DelegationStatus)>>>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl DelegationExecutor for LifecycleRecordingExecutor {
+        async fn execute(
+            &self,
+            context: DelegationExecutionContext,
+            _progress: DelegationProgressSink,
+        ) -> Result<DelegationExecutionOutcome, DelegationExecutionError> {
+            time::sleep(self.delay).await;
+            Ok(DelegationExecutionOutcome {
+                summary: format!("done {}", context.metadata.id),
+                changed_files: Vec::new(),
+                artifacts: Vec::new(),
+            })
+        }
+
+        async fn finish_task(
+            &self,
+            context: &DelegationExecutionContext,
+            committed: bool,
+        ) -> Result<(), DelegationExecutionError> {
+            let status = self
+                .store
+                .load(&context.metadata.id)
+                .await
+                .map_err(|error| DelegationExecutionError::new(error.to_string()))?
+                .status;
+            self.observations
+                .lock()
+                .expect("lifecycle observations lock")
+                .push((committed, status));
+            Ok(())
+        }
+    }
+
     fn request(turn: &str) -> DelegationCreateRequest {
         DelegationCreateRequest {
             parent_session_id: SessionId::from_str("session_aaaaaaaa").expect("valid session id"),
@@ -828,12 +1010,13 @@ mod tests {
                 .await
                 .expect("create delegation");
         }
-        for _ in 0..100usize {
-            if max_active.load(Ordering::SeqCst) == 4 {
-                break;
+        time::timeout(TEST_EVENT_TIMEOUT, async {
+            while max_active.load(Ordering::SeqCst) != 4 {
+                time::sleep(Duration::from_millis(10)).await;
             }
-            time::sleep(Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("runner should fill all four execution slots");
         assert_eq!(max_active.load(Ordering::SeqCst), 4);
         release.store(1, Ordering::SeqCst);
         runner.wait_until_idle().await;
@@ -844,6 +1027,71 @@ mod tests {
             .iter()
             .all(|summary| summary.status == DelegationStatus::Completed));
         assert_eq!(max_active.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn detached_subagent_keeps_session_runtime_lease() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime_lock = dir.path().join("runtime.lock");
+        let owner_lease = SessionRuntimeLease::acquire_for_test(&runtime_lock)
+            .await
+            .expect("runtime lease");
+        let active = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicUsize::new(0));
+        let runner = runner(
+            DelegationStore::new(dir.path().join("sessions/session_aaaaaaaa")),
+            RecordingExecutor {
+                active: Arc::clone(&active),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::ZERO,
+                release: Some(Arc::clone(&release)),
+                fail: false,
+                seen_initial_steering: None,
+            },
+            1,
+            Duration::from_secs(5),
+        );
+        runner
+            .bind_runtime_lease(owner_lease.clone_for_worker())
+            .await;
+        runner
+            .create(request("turn-detached-runtime-lease"))
+            .await
+            .expect("create delegation");
+        time::timeout(TEST_EVENT_TIMEOUT, async {
+            while active.load(Ordering::SeqCst) == 0 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delegation should start");
+
+        drop(owner_lease);
+        drop(runner);
+        assert!(
+            crate::storage::FileLockGuard::try_lock_exclusive(&runtime_lock)
+                .await
+                .expect("try runtime lock")
+                .is_none(),
+            "detached subagent must retain the session runtime lease"
+        );
+
+        release.store(1, Ordering::SeqCst);
+        let reacquired = time::timeout(TEST_EVENT_TIMEOUT, async {
+            loop {
+                if let Some(guard) =
+                    crate::storage::FileLockGuard::try_lock_exclusive(&runtime_lock)
+                        .await
+                        .expect("try runtime lock")
+                {
+                    return guard;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runtime lease should release after detached subagent finishes");
+        drop(reacquired);
     }
 
     #[tokio::test]
@@ -873,8 +1121,20 @@ mod tests {
             .await
             .expect_err("cancelled creation should not register a subagent");
         assert!(matches!(error, DelegationRunnerError::Interrupted));
-        time::sleep(Duration::from_millis(30)).await;
-        let summaries = runner.list().await.expect("list");
+        let summaries = time::timeout(TEST_EVENT_TIMEOUT, async {
+            loop {
+                let summaries = runner.list().await.expect("list");
+                if summaries
+                    .iter()
+                    .all(|summary| summary.status == DelegationStatus::Abandoned)
+                {
+                    return summaries;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pre-registration cancellation should finish rollback");
         assert!(
             summaries.iter().all(|summary| summary.status == DelegationStatus::Abandoned),
             "pre-registration cancellation may retain an audit record, but it must not leave a queued/running subagent: {summaries:?}"
@@ -907,7 +1167,6 @@ mod tests {
             .await
             .expect("queue insertion is successful registration");
         cancellation.cancel();
-        time::sleep(Duration::from_millis(30)).await;
         let persisted = runner.store().load(&metadata.id).await.expect("load");
         assert!(
             matches!(
@@ -1000,6 +1259,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runner_finalizes_task_checkpoint_after_terminal_status_is_persisted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = DelegationStore::new(dir.path().join("sessions/session_aaaaaaaa"));
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = DelegationRunner::new(
+            store.clone(),
+            Arc::new(LifecycleRecordingExecutor {
+                store,
+                observations: Arc::clone(&observations),
+                delay: Duration::ZERO,
+            }),
+            DelegationRunnerConfig {
+                max_concurrent: 1,
+                wall_timeout: Duration::from_secs(5),
+                wait: DelegationWaitConfig::default(),
+            },
+        )
+        .expect("runner");
+
+        runner
+            .create(request("turn-lifecycle-success"))
+            .await
+            .expect("create");
+        runner.wait_until_idle().await;
+
+        assert_eq!(
+            observations
+                .lock()
+                .expect("lifecycle observations lock")
+                .as_slice(),
+            &[(true, DelegationStatus::Completed)]
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_rolls_back_task_checkpoint_after_timeout_is_persisted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = DelegationStore::new(dir.path().join("sessions/session_aaaaaaaa"));
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = DelegationRunner::new(
+            store.clone(),
+            Arc::new(LifecycleRecordingExecutor {
+                store,
+                observations: Arc::clone(&observations),
+                delay: Duration::from_millis(50),
+            }),
+            DelegationRunnerConfig {
+                max_concurrent: 1,
+                wall_timeout: Duration::from_millis(5),
+                wait: DelegationWaitConfig::default(),
+            },
+        )
+        .expect("runner");
+
+        runner
+            .create(request("turn-lifecycle-timeout"))
+            .await
+            .expect("create");
+        runner.wait_until_idle().await;
+
+        assert_eq!(
+            observations
+                .lock()
+                .expect("lifecycle observations lock")
+                .as_slice(),
+            &[(false, DelegationStatus::Failed)]
+        );
+    }
+
+    #[tokio::test]
     async fn runner_abandons_unfinished_and_aborts_running_tasks() {
         let dir = tempfile::tempdir().expect("temp dir");
         let runner = runner(
@@ -1047,19 +1376,8 @@ mod tests {
         );
         let first = runner.create(request("turn-a")).await.expect("create");
         let second = runner.create(request("turn-b")).await.expect("create");
-        for _ in 0..50usize {
-            if runner
-                .store()
-                .load(&first.id)
-                .await
-                .expect("load first")
-                .status
-                == DelegationStatus::Running
-            {
-                break;
-            }
-            time::sleep(Duration::from_millis(10)).await;
-        }
+        let running = wait_for_status(&runner, &first.id, DelegationStatus::Running).await;
+        assert_eq!(running.status, DelegationStatus::Running);
         let corrupt_dir = runner.store().delegations_dir().join("subagent_badbadbad");
         tokio::fs::create_dir_all(&corrupt_dir)
             .await
@@ -1142,14 +1460,8 @@ mod tests {
             .await
             .expect("steer queued");
 
-        for _ in 0..100usize {
-            if runner.store().load(&first.id).await.expect("load").status
-                == DelegationStatus::Running
-            {
-                break;
-            }
-            time::sleep(Duration::from_millis(5)).await;
-        }
+        let running = wait_for_status(&runner, &first.id, DelegationStatus::Running).await;
+        assert_eq!(running.status, DelegationStatus::Running);
         release.store(1, Ordering::SeqCst);
         runner.wait_until_idle().await;
         let seen = seen.lock().expect("steering lock");

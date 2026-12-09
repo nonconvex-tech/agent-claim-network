@@ -15,9 +15,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{SessionTurnEvent, SessionTurnEventRecorder};
+use crate::api::{CompletedSessionTurnMessage, SessionTurnEvent, SessionTurnEventRecorder};
 use crate::session::{
     TurnJournalEventKind, TurnJournalFlush, TurnJournalStatus, TurnJournalWriter,
+    TURN_JOURNAL_DURABILITY_TIMEOUT,
 };
 
 pub(super) struct TurnJournalCommand {
@@ -60,11 +61,29 @@ impl TurnJournalSink {
                 ack: Some(ack_tx),
             })
             .map_err(|_| anyhow::anyhow!("turn journal writer is closed"))?;
-        match ack_rx.await {
+        await_turn_journal_ack(ack_rx, Some(TURN_JOURNAL_DURABILITY_TIMEOUT)).await
+    }
+}
+
+async fn await_turn_journal_ack(
+    ack_rx: oneshot::Receiver<Result<(), String>>,
+    timeout: Option<Duration>,
+) -> anyhow::Result<()> {
+    let Some(timeout) = timeout else {
+        return match ack_rx.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => anyhow::bail!(error),
             Err(_) => anyhow::bail!("turn journal writer stopped before durable ack"),
-        }
+        };
+    };
+    match time::timeout(timeout, ack_rx).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(error))) => anyhow::bail!(error),
+        Ok(Err(_)) => anyhow::bail!("turn journal writer stopped before durable ack"),
+        Err(_) => anyhow::bail!(
+            "turn journal durable ack exceeded {}s; current run must stop",
+            timeout.as_secs()
+        ),
     }
 }
 
@@ -75,11 +94,21 @@ pub(super) struct TurnJournalDurableEventRecorder {
 
 #[async_trait]
 impl SessionTurnEventRecorder for TurnJournalDurableEventRecorder {
+    async fn record_assistant_output_checkpoint(&mut self, text: &str) -> anyhow::Result<()> {
+        self.assistant_delta_flusher.flush();
+        self.sink
+            .send_immediate_durable(TurnJournalEventKind::AssistantOutputCheckpoint {
+                text: text.to_string(),
+            })
+            .await
+    }
     async fn record(&mut self, event: SessionTurnEvent) -> anyhow::Result<()> {
         match event {
             SessionTurnEvent::Warning { .. }
             | SessionTurnEvent::CompactionStarted { .. }
             | SessionTurnEvent::CompactionCompleted { .. }
+            | SessionTurnEvent::RecapRequested { .. }
+            | SessionTurnEvent::CompactionSkipped { .. }
             | SessionTurnEvent::CompactionFailed { .. } => Ok(()),
             SessionTurnEvent::NonStreamingFallbackAttemptStarted {
                 attempt,
@@ -94,6 +123,26 @@ impl SessionTurnEventRecorder for TurnJournalDurableEventRecorder {
                             max_attempts,
                             previous_error,
                         },
+                    )
+                    .await
+            }
+            SessionTurnEvent::AssistantOutputDiscarded => {
+                self.assistant_delta_flusher.flush();
+                self.sink
+                    .send_immediate_durable(TurnJournalEventKind::AssistantOutputDiscarded)
+                    .await
+            }
+            SessionTurnEvent::AssistantOutputAccepted => {
+                self.assistant_delta_flusher.flush();
+                self.sink
+                    .send_immediate_durable(TurnJournalEventKind::AssistantOutputAccepted)
+                    .await
+            }
+            SessionTurnEvent::AssistantOutputPreservedForFallback => {
+                self.assistant_delta_flusher.flush();
+                self.sink
+                    .send_immediate_durable(
+                        TurnJournalEventKind::AssistantOutputPreservedForFallback,
                     )
                     .await
             }
@@ -199,6 +248,53 @@ impl SessionTurnEventRecorder for TurnJournalDurableEventRecorder {
             | SessionTurnEvent::AssistantTextDelta { .. }
             | SessionTurnEvent::ToolCallProgress { .. } => Ok(()),
         }
+    }
+
+    async fn record_completed_message(
+        &mut self,
+        message: &CompletedSessionTurnMessage,
+    ) -> anyhow::Result<()> {
+        let Some((source, fingerprint, text)) = message.model_context_snapshot() else {
+            return Ok(());
+        };
+        self.sink
+            .send_immediate_durable(TurnJournalEventKind::ModelContextAppended {
+                source: *source,
+                fingerprint: fingerprint.to_string(),
+                text: text.to_string(),
+            })
+            .await
+    }
+
+    async fn record_provider_request_rejected(
+        &mut self,
+        rejection_id: u64,
+        discard_turn: bool,
+    ) -> anyhow::Result<()> {
+        self.assistant_delta_flusher.flush();
+        self.sink
+            .send_immediate_durable(TurnJournalEventKind::ProviderRequestRejected {
+                rejection_id,
+                discard_turn,
+            })
+            .await
+    }
+
+    async fn record_historical_media_cleanup(&mut self) -> anyhow::Result<()> {
+        self.sink
+            .send_immediate_durable(TurnJournalEventKind::HistoricalMediaCleaned)
+            .await
+    }
+
+    async fn record_provider_request_retried_after_rejection(
+        &mut self,
+        rejection_id: u64,
+    ) -> anyhow::Result<()> {
+        self.sink
+            .send_immediate_durable(TurnJournalEventKind::ProviderRequestRetriedAfterRejection {
+                rejection_id,
+            })
+            .await
     }
 }
 
@@ -447,5 +543,24 @@ mod tests {
         let ack = fallback.ack.expect("fallback state requires durable ack");
         ack.send(Ok(())).expect("record task still waits for ack");
         assert!(record.await.expect("record task join").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn durable_sink_ack_timeout_stops_waiting_after_ten_seconds() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(TurnJournalCommand {
+            created_at: Utc::now(),
+            kind: TurnJournalEventKind::TurnStarted,
+            flush: TurnJournalFlush::Immediate,
+            ack: Some(ack_tx),
+        })
+        .unwrap();
+        let error = await_turn_journal_ack(ack_rx, Some(TURN_JOURNAL_DURABILITY_TIMEOUT))
+            .await
+            .expect_err("missing writer ack should fail the current run");
+        assert!(error
+            .to_string()
+            .contains("durable ack exceeded 10s; current run must stop"));
     }
 }

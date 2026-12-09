@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io::{ErrorKind, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,8 +18,12 @@ use serde_json::Value;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::api::{CompletedSessionTurnMessage, SessionTurnContentBlock};
-use crate::claim::{AgentId, Claim, ClaimId, Dispute, DisputeId, SessionId, TraceId};
+use crate::api::{
+    CompletedSessionTurnMessage, ModelContextSource, ProviderReplayIdentity, ProviderReplayState,
+    ProviderRuntimeChainId, ProviderRuntimeFallbackScope, SessionTurnContentBlock,
+    SessionTurnMessage,
+};
+use crate::claim::{AgentId, Claim, ClaimId, Dispute, SessionId, TraceId};
 use crate::skill::SkillInstructions;
 use crate::storage::{
     paths, read_yaml, write_text_atomic, write_yaml_atomic, FileLockGuard, StorageError,
@@ -31,14 +36,20 @@ pub use cleanup::{
     cleanup_old_sessions, SessionCleanupAbortCheck, SessionCleanupConfig, SessionCleanupEntry,
     SessionCleanupOutcome, SessionCleanupReport,
 };
+pub(crate) use turn_journal::TURN_JOURNAL_DURABILITY_TIMEOUT;
 pub use turn_journal::{
     canonical_user_content_hash, replay_turn_journal, turn_journal_recovery_context,
     turn_journal_recovery_context_for_chain, CompactionAssetKind, CompactionAssetReference,
-    RecoveryContextLimits, TurnJournalEvent, TurnJournalEventKind, TurnJournalFlush,
+    RecoveryContextLimits, TurnJournalBackgroundProcessCompletion, TurnJournalEvent,
+    TurnJournalEventKind, TurnJournalFlush, TurnJournalModelContext,
     TurnJournalNonStreamingFallback, TurnJournalNonStreamingFallbackState, TurnJournalProjection,
     TurnJournalRead, TurnJournalStatus, TurnJournalTimelineItem, TurnJournalToolCall,
     TurnJournalTurn, TurnJournalWarning, TurnJournalWriter,
 };
+
+pub(crate) async fn read_session_turn_journal(path: &Path) -> TurnJournalRead {
+    turn_journal::read_turn_journal(path).await
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionStoreError {
@@ -52,6 +63,8 @@ pub enum SessionStoreError {
     Storage(#[from] StorageError),
     #[error("session JSONL 序列化失败: {0}")]
     JsonEncode(#[from] serde_json::Error),
+    #[error("provider history WAL 编解码失败: {0}")]
+    ProviderHistoryCodec(String),
     #[error("session JSONL 第 {line} 行解析失败: {source}")]
     JsonLine {
         line: usize,
@@ -79,6 +92,16 @@ pub enum SessionStoreError {
     NotClosed {
         session_id: String,
         status: SessionStatus,
+    },
+    #[error("session {session_id} 已被其他进程打开，不能 resume")]
+    RuntimeLocked { session_id: String },
+    #[error("session {session_id} 没有真实用户输入，不能 resume")]
+    NoRealUserInput { session_id: String },
+    #[error("session runtime lock 失败 ({path:?}): {source}")]
+    RuntimeLock {
+        path: PathBuf,
+        #[source]
+        source: anyhow::Error,
     },
     #[error("session {session_id} message_count={message_count} 与 messages.jsonl 行数 {actual_count} 不一致")]
     MessageCountMismatch {
@@ -139,6 +162,10 @@ pub enum SessionStoreError {
         #[source]
         source: anyhow::Error,
     },
+    #[error("turn journal 持久化执行器不可用: {0}")]
+    TurnJournalWriterUnavailable(String),
+    #[error("turn journal 持久化超过 {seconds}s，当前运行必须停止")]
+    TurnJournalDurabilityTimeout { seconds: u64 },
 }
 
 impl SessionStoreError {
@@ -166,57 +193,49 @@ pub struct CompactionCheckpoint {
     pub summary_start_index: usize,
     pub summary_end_index: usize,
     pub summary_segment_hash: String,
-    pub recap_start_index: usize,
-    pub recap_end_index: usize,
-    pub recap_segment_hash: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<ActiveTurnCompactionCursor>,
+    /// 手动同时压缩 recovery turn 时，canonical summary 提交不能删除其压缩后 Provider WAL。
     #[serde(default)]
-    pub prepared_claims: Vec<Claim>,
-    #[serde(default)]
-    pub prepared_disputes: Vec<Dispute>,
-    #[serde(default)]
-    pub used_claim_ids: Vec<ClaimId>,
-    pub trace_text: String,
-    pub trace_created_at: DateTime<Utc>,
-    pub trace_id: Option<TraceId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_report: Option<CompactionAppliedReport>,
+    pub preserve_provider_history: bool,
     pub status: CompactionCheckpointStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactionAppliedReport {
-    pub trace_id: Option<TraceId>,
-    #[serde(default)]
-    pub new_claim_ids: Vec<ClaimId>,
-    #[serde(default)]
-    pub updated_claim_ids: Vec<ClaimId>,
-    #[serde(default)]
-    pub used_claim_ids: Vec<ClaimId>,
-    #[serde(default)]
-    pub new_dispute_ids: Vec<DisputeId>,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Open-session Recap 与 Finalize 共用 checkpoint 的落地状态。
 pub enum FinalizeCheckpointStatus {
     Prepared,
     Applied,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizeClaimRevision {
+    pub claim_id: ClaimId,
+    /// `None` 表示 prepare 时该 claim 尚不存在。
+    pub preimage_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Recap/Finalize 共用的单代 checkpoint；物理文件名保留为 `finalize_checkpoint.yaml`。
 pub struct FinalizeCheckpoint {
+    #[serde(default)]
+    pub analysis_claims: Option<Vec<Claim>>,
+    #[serde(default)]
+    pub applied_claims: Vec<Claim>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub recap_start_index: usize,
     pub recap_end_index: usize,
     pub recap_segment_hash: String,
     #[serde(default)]
     pub prepared_claims: Vec<Claim>,
+    /// 兼容旧检查点；新记录使用 analysis_claims，不再重复保存哈希。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_claim_revisions: Vec<FinalizeClaimRevision>,
     #[serde(default)]
     pub prepared_disputes: Vec<Dispute>,
     #[serde(default)]
@@ -227,6 +246,19 @@ pub struct FinalizeCheckpoint {
     pub status: FinalizeCheckpointStatus,
 }
 
+/// checkpoint 只有从当前 recap cursor 开始、且终点仍在 canonical 尾部内时，
+/// 才代表尚未兑现的本代 Recap/Finalize 输入。cursor 已越过起点的 Applied 文件
+/// 是上一代成功后的恢复残留，不能阻止新的 Prepared 前抢占。
+pub(crate) fn finalize_checkpoint_covers_pending_range(
+    checkpoint: &FinalizeCheckpoint,
+    recapped_until: usize,
+    message_count: usize,
+) -> bool {
+    checkpoint.recap_start_index == recapped_until
+        && checkpoint.recap_end_index >= checkpoint.recap_start_index
+        && checkpoint.recap_end_index <= message_count
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionCompactionState {
     pub committed_summary: String,
@@ -234,6 +266,45 @@ pub struct SessionCompactionState {
     pub active_turn_summary: Option<String>,
     pub summary_updated_at: DateTime<Utc>,
     pub frontier: CompactionFrontier,
+    /// 最近一次实际发送的 provider-neutral 历史窗口。
+    /// 普通 main request 与 compaction 后请求共用该有界 WAL；后续请求
+    /// 从稳定基线与 canonical cursor 继续追加，禁止重新投影旧前缀。
+    // 旧 session.yaml 仍可反序列化该字段；新写入统一落到独立
+    // provider_history.json，避免媒体窗口放大所有 metadata 更新。
+    #[serde(skip_serializing)]
+    pub provider_history: Option<Box<CompactedProviderHistory>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactedProviderHistory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_identity: Option<ProviderReplayIdentity>,
+    /// 该窗口仍包含未进入 canonical transcript 的恢复 turn。跨 Provider 身份时只能
+    /// 投影其中的中性内容；新的成功 turn 提交后清除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_turn_id: Option<String>,
+    /// 最早仍未解决 recovery turn 开始前的 canonical message 数。后续失败 turn
+    /// 可以推进 Provider WAL 的 canonical cursor，但手动 compact 仍须从这里规划。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_base_message_count: Option<usize>,
+    /// `None` 表示 cursor 已随 canonical commit 确认；`Some` 表示这是当前 turn
+    /// 的 write-ahead 窗口。它可以是最后一次实际请求，也可以暂存尚待 canonical
+    /// commit 接受的 response-inclusive history，cursor 可暂时领先 messages.jsonl。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_turn: Option<PendingProviderHistoryTurn>,
+    pub canonical_message_until: usize,
+    pub messages: Vec<SessionTurnMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingProviderHistoryTurn {
+    pub turn_id: String,
+    pub base_message_count: usize,
+    /// `messages[..provider_request_message_count]` 是本 turn 最后一次真正发给
+    /// Provider 的请求。其后的 response suffix 只有 canonical commit 后才能成为
+    /// 稳定历史；失败、取消或 crash 恢复时必须裁掉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_request_message_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +337,7 @@ impl SessionCompactionState {
                 committed_message_until,
                 active_turn: None,
             },
+            provider_history: None,
         }
     }
 
@@ -307,6 +379,8 @@ impl<'de> Deserialize<'de> for SessionCompactionState {
             compacted_until: Option<usize>,
             #[serde(default)]
             summary: Option<String>,
+            #[serde(default)]
+            provider_history: Option<Box<CompactedProviderHistory>>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -325,6 +399,7 @@ impl<'de> Deserialize<'de> for SessionCompactionState {
             active_turn_summary: wire.active_turn_summary,
             summary_updated_at: wire.summary_updated_at,
             frontier,
+            provider_history: wire.provider_history,
         };
         state.normalize_active_turn();
         Ok(state)
@@ -348,6 +423,12 @@ pub struct SessionMetadata {
     pub finalized_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub recapped_until: usize,
+    /// 已成功交给主模型的后台进程终态 journal seq。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_background_completion_until_seq: Option<u64>,
+    /// 已进入 recap/finalize 的后台进程终态 journal seq。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap_background_completion_until_seq: Option<u64>,
     #[serde(default)]
     pub compaction: Option<SessionCompactionState>,
 }
@@ -374,13 +455,19 @@ pub struct SessionPaths {
     /// compact 超限降级使用的不可变内容寻址资产；跟随 session 生命周期清理。
     pub compaction_assets_dir: PathBuf,
     pub session_yaml: PathBuf,
+    pub provider_history_json: PathBuf,
+    pub provider_rejection_recovery_json: PathBuf,
     pub system_prompt: PathBuf,
     pub messages_jsonl: PathBuf,
     pub turn_events_jsonl: PathBuf,
     pub compaction_events_jsonl: PathBuf,
     pub compaction_checkpoint_yaml: PathBuf,
+    /// Recap/Finalize 共用 checkpoint 的既有物理路径。
     pub finalize_checkpoint_yaml: PathBuf,
+    /// Recap/Finalize 共用的 session 级执行锁。
     pub finalize_lock: PathBuf,
+    /// 交互运行期独占锁；进程异常退出时由操作系统自动释放。
+    pub runtime_lock: PathBuf,
     pub session_lock: PathBuf,
     pub session_events_log: PathBuf,
 }
@@ -391,6 +478,8 @@ impl SessionPaths {
         Self {
             compaction_assets_dir: dir.join("compaction_assets"),
             session_yaml: dir.join("session.yaml"),
+            provider_history_json: dir.join("provider_history.json"),
+            provider_rejection_recovery_json: dir.join("provider_rejection_recovery.json"),
             system_prompt: dir.join("system_prompt.md"),
             messages_jsonl: dir.join("messages.jsonl"),
             turn_events_jsonl: dir.join("turn_events.jsonl"),
@@ -398,6 +487,7 @@ impl SessionPaths {
             compaction_checkpoint_yaml: dir.join("compaction_checkpoint.yaml"),
             finalize_checkpoint_yaml: dir.join("finalize_checkpoint.yaml"),
             finalize_lock: dir.join("finalize.lock"),
+            runtime_lock: dir.join("runtime.lock"),
             session_lock: dir.join("session.lock"),
             session_events_log: dir.join("session_events.log"),
             dir,
@@ -413,6 +503,8 @@ pub struct SessionMessage {
     pub created_at: DateTime<Utc>,
     #[serde(default = "default_session_model")]
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_replay: Option<ProviderReplayState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +541,11 @@ pub enum SessionContentBlock {
     Text {
         text: String,
     },
+    ModelContext {
+        source: ModelContextSource,
+        fingerprint: String,
+        text: String,
+    },
     SkillInstructions {
         instruction: SkillInstructions,
     },
@@ -467,6 +564,11 @@ pub enum SessionContentBlock {
         id: String,
         name: String,
         input: Value,
+    },
+    InvalidToolUse {
+        id: String,
+        name: String,
+        error: String,
     },
     ToolResult {
         tool_use_id: String,
@@ -514,6 +616,15 @@ impl From<SessionTurnContentBlock> for SessionContentBlock {
     fn from(block: SessionTurnContentBlock) -> Self {
         match block {
             SessionTurnContentBlock::Text { text } => Self::Text { text },
+            SessionTurnContentBlock::ModelContext {
+                source,
+                fingerprint,
+                text,
+            } => Self::ModelContext {
+                source,
+                fingerprint,
+                text,
+            },
             SessionTurnContentBlock::SkillInstructions { instruction } => {
                 Self::SkillInstructions { instruction }
             }
@@ -530,6 +641,9 @@ impl From<SessionTurnContentBlock> for SessionContentBlock {
             SessionTurnContentBlock::ToolUse { id, name, input } => {
                 Self::ToolUse { id, name, input }
             }
+            SessionTurnContentBlock::InvalidToolUse { id, name, error } => {
+                Self::InvalidToolUse { id, name, error }
+            }
             SessionTurnContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -545,6 +659,15 @@ impl From<SessionContentBlock> for SessionTurnContentBlock {
     fn from(block: SessionContentBlock) -> Self {
         match block {
             SessionContentBlock::Text { text } => Self::Text { text },
+            SessionContentBlock::ModelContext {
+                source,
+                fingerprint,
+                text,
+            } => Self::ModelContext {
+                source,
+                fingerprint,
+                text,
+            },
             SessionContentBlock::SkillInstructions { instruction } => {
                 Self::SkillInstructions { instruction }
             }
@@ -559,6 +682,9 @@ impl From<SessionContentBlock> for SessionTurnContentBlock {
                 filename,
             },
             SessionContentBlock::ToolUse { id, name, input } => Self::ToolUse { id, name, input },
+            SessionContentBlock::InvalidToolUse { id, name, error } => {
+                Self::InvalidToolUse { id, name, error }
+            }
             SessionContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -576,12 +702,87 @@ pub struct NewSessionMessage {
     pub content: Vec<SessionContentBlock>,
     pub created_at: DateTime<Utc>,
     pub model: String,
+    pub provider_replay: Option<ProviderReplayState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumedSessionSummary {
-    pub metadata: SessionMetadata,
+    pub id: SessionId,
+    pub status: SessionStatus,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
     pub last_user_text: Option<String>,
+}
+
+/// 持有 session 的交互运行期所有权；drop 时自动释放跨进程锁。
+pub struct SessionRuntimeLease {
+    _guard: Arc<FileLockGuard>,
+}
+
+impl fmt::Debug for SessionRuntimeLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("SessionRuntimeLease").finish()
+    }
+}
+
+impl SessionRuntimeLease {
+    /// 让当前 session 的后台 worker 延长同一把运行期锁，但不对外暴露任意 Clone。
+    pub(crate) fn clone_for_worker(&self) -> Self {
+        Self {
+            _guard: Arc::clone(&self._guard),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn acquire_for_test(path: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            _guard: Arc::new(FileLockGuard::lock_exclusive(path).await?),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionResumeKind {
+    Closed,
+    Interrupted,
+    Finalizing,
+}
+
+#[derive(Debug)]
+pub struct RuntimeSession {
+    pub session: SessionHandle,
+    pub runtime_lease: SessionRuntimeLease,
+}
+
+#[derive(Debug)]
+pub struct ResumedRuntimeSession {
+    pub session: SessionHandle,
+    pub runtime_lease: SessionRuntimeLease,
+    pub kind: SessionResumeKind,
+}
+
+impl std::ops::Deref for ResumedRuntimeSession {
+    type Target = SessionHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for ResumedRuntimeSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResumableSessionMetadata {
+    id: SessionId,
+    agent_id: AgentId,
+    status: SessionStatus,
+    updated_at: DateTime<Utc>,
+    closed_at: Option<DateTime<Utc>>,
+    finalized_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,8 +791,16 @@ pub struct HistoricalTurn {
     pub assistant_text: Option<String>,
 }
 
+enum ProviderHistoryFile {
+    Missing,
+    Loaded(CompactedProviderHistory),
+    Invalid(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoricalTimelineTurn {
+    /// journal turn 的稳定标识；仅有 canonical messages 的旧历史没有该字段。
+    pub turn_id: Option<String>,
     pub user_text: String,
     /// canonical user content 的稳定哈希；新 journal 用它与 `messages.jsonl` 精确对齐。
     pub canonical_user_content_hash: Option<String>,
@@ -610,6 +819,7 @@ pub struct HistoricalTimelineTurn {
 impl From<HistoricalTurn> for HistoricalTimelineTurn {
     fn from(turn: HistoricalTurn) -> Self {
         Self {
+            turn_id: None,
             user_text: turn.user_text,
             canonical_user_content_hash: None,
             assistant_completed: turn.assistant_text.is_some(),
@@ -631,6 +841,7 @@ impl NewSessionMessage {
             content,
             created_at: Utc::now(),
             model: default_session_model(),
+            provider_replay: None,
         }
     }
 
@@ -656,6 +867,7 @@ impl NewSessionMessage {
             content,
             created_at: Utc::now(),
             model: model.into(),
+            provider_replay: None,
         }
     }
 
@@ -678,7 +890,13 @@ impl NewSessionMessage {
             content,
             created_at,
             model: model.into(),
+            provider_replay: None,
         }
+    }
+
+    pub fn with_provider_replay(mut self, provider_replay: ProviderReplayState) -> Self {
+        self.provider_replay = Some(provider_replay);
+        self
     }
 }
 
@@ -729,9 +947,70 @@ impl SessionStore {
         system_prompt: &str,
         source: impl Into<String>,
         model: impl Into<String>,
-        mut id_factory: F,
+        id_factory: F,
         max_attempts: usize,
     ) -> Result<SessionHandle, SessionStoreError>
+    where
+        F: FnMut() -> SessionId,
+    {
+        let (session, _) = self
+            .create_with_metadata_id_factory_inner(
+                agent_id,
+                system_prompt,
+                source.into(),
+                model.into(),
+                id_factory,
+                max_attempts,
+                false,
+            )
+            .await?;
+        Ok(session)
+    }
+
+    pub(crate) async fn create_runtime_with_metadata_id_factory<F>(
+        &self,
+        agent_id: &AgentId,
+        system_prompt: &str,
+        source: impl Into<String>,
+        model: impl Into<String>,
+        id_factory: F,
+        max_attempts: usize,
+    ) -> Result<RuntimeSession, SessionStoreError>
+    where
+        F: FnMut() -> SessionId,
+    {
+        let (session, runtime_lease) = self
+            .create_with_metadata_id_factory_inner(
+                agent_id,
+                system_prompt,
+                source.into(),
+                model.into(),
+                id_factory,
+                max_attempts,
+                true,
+            )
+            .await?;
+        let runtime_lease = runtime_lease.ok_or_else(|| SessionStoreError::RuntimeLock {
+            path: session.paths.runtime_lock.clone(),
+            source: anyhow::anyhow!("新 session 未取得 runtime lock"),
+        })?;
+        Ok(RuntimeSession {
+            session,
+            runtime_lease,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_with_metadata_id_factory_inner<F>(
+        &self,
+        agent_id: &AgentId,
+        system_prompt: &str,
+        source: String,
+        model: String,
+        mut id_factory: F,
+        max_attempts: usize,
+        acquire_runtime_lease: bool,
+    ) -> Result<(SessionHandle, Option<SessionRuntimeLease>), SessionStoreError>
     where
         F: FnMut() -> SessionId,
     {
@@ -746,13 +1025,21 @@ impl SessionStore {
             .map_err(|e| SessionStoreError::io(&sessions_dir, e))?;
 
         let mut last_id = None;
-        let source = source.into();
-        let model = model.into();
         for _ in 0..max_attempts {
             let session_id = id_factory();
             let paths = SessionPaths::new(&agent_home, &session_id);
             match fs::create_dir(&paths.dir).await {
                 Ok(()) => {
+                    let runtime_lease =
+                        if acquire_runtime_lease {
+                            Some(self.try_acquire_runtime_lease(&paths).await?.ok_or_else(
+                                || SessionStoreError::RuntimeLocked {
+                                    session_id: session_id.to_string(),
+                                },
+                            )?)
+                        } else {
+                            None
+                        };
                     let now = Utc::now();
                     let metadata = SessionMetadata {
                         id: session_id,
@@ -767,6 +1054,8 @@ impl SessionStore {
                         message_count: 0,
                         finalized_at: None,
                         recapped_until: 0,
+                        provider_background_completion_until_seq: Some(0),
+                        recap_background_completion_until_seq: Some(0),
                         compaction: None,
                     };
                     write_yaml_atomic(&paths.session_yaml, &metadata).await?;
@@ -774,7 +1063,7 @@ impl SessionStore {
                     write_text_atomic(&paths.messages_jsonl, b"").await?;
                     write_text_atomic(&paths.turn_events_jsonl, b"").await?;
                     write_text_atomic(&paths.compaction_events_jsonl, b"").await?;
-                    return Ok(SessionHandle { metadata, paths });
+                    return Ok((SessionHandle::new(metadata, paths), runtime_lease));
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     last_id = Some(session_id.into_string());
@@ -789,6 +1078,23 @@ impl SessionStore {
             last_id: last_id.unwrap_or_else(|| "?".to_string()),
             sessions_dir,
         })
+    }
+
+    async fn try_acquire_runtime_lease(
+        &self,
+        paths: &SessionPaths,
+    ) -> Result<Option<SessionRuntimeLease>, SessionStoreError> {
+        FileLockGuard::try_lock_exclusive(&paths.runtime_lock)
+            .await
+            .map(|guard| {
+                guard.map(|guard| SessionRuntimeLease {
+                    _guard: Arc::new(guard),
+                })
+            })
+            .map_err(|source| SessionStoreError::RuntimeLock {
+                path: paths.runtime_lock.clone(),
+                source,
+            })
     }
 
     pub async fn list_resumable_sessions(
@@ -829,7 +1135,7 @@ impl SessionStore {
                 continue;
             };
             let paths = SessionPaths::new(&agent_home, &session_id);
-            let metadata: SessionMetadata = match read_yaml(&paths.session_yaml).await {
+            let metadata: ResumableSessionMetadata = match read_yaml(&paths.session_yaml).await {
                 Ok(metadata) => metadata,
                 Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
                     log::warn!(
@@ -841,29 +1147,49 @@ impl SessionStore {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if metadata.status != SessionStatus::Closed || metadata.agent_id != *agent_id {
+            let resumable_status = match metadata.status {
+                SessionStatus::Open => {
+                    metadata.closed_at.is_none() && metadata.finalized_at.is_none()
+                }
+                SessionStatus::Closed => true,
+                SessionStatus::Finalizing => {
+                    metadata.closed_at.is_none() && metadata.finalized_at.is_none()
+                }
+            };
+            if !resumable_status || metadata.agent_id != *agent_id {
                 continue;
             }
-            let handle = SessionHandle { metadata, paths };
-            let messages = handle.read_messages().await?;
-            let last_user_text = match extract_last_user_text(&messages) {
-                Some(text) => Some(text),
-                None => resumable_journal_last_user_text(&handle.paths).await,
+            // Finalizing 可能仍由 Supervisor 或前台 Finalize 持有 runtime lease；它仍应进入
+            // picker，选择后再在最终预检中诊断。Open/Closed 则继续隐藏活跃占用者。
+            let _runtime_lease = if metadata.status == SessionStatus::Finalizing {
+                None
+            } else {
+                let Some(runtime_lease) = self.try_acquire_runtime_lease(&paths).await? else {
+                    continue;
+                };
+                Some(runtime_lease)
             };
+            let id = metadata.id;
+            let status = metadata.status;
+            let updated_at = metadata.updated_at;
+            let closed_at = metadata.closed_at;
+            let last_user_text = resumable_last_user_text(&paths).await?;
             let Some(last_user_text) = last_user_text else {
                 continue;
             };
             sessions.push(ResumedSessionSummary {
+                id,
+                status,
+                updated_at,
+                closed_at,
                 last_user_text: Some(last_user_text),
-                metadata: handle.metadata,
             });
         }
         sessions.sort_by(|a, b| {
-            b.metadata
-                .closed_at
-                .cmp(&a.metadata.closed_at)
-                .then_with(|| b.metadata.updated_at.cmp(&a.metadata.updated_at))
-                .then_with(|| b.metadata.id.as_str().cmp(a.metadata.id.as_str()))
+            b.closed_at
+                .unwrap_or(b.updated_at)
+                .cmp(&a.closed_at.unwrap_or(a.updated_at))
+                .then_with(|| b.id.as_str().cmp(a.id.as_str()))
         });
         Ok(sessions)
     }
@@ -888,7 +1214,7 @@ impl SessionStore {
                 agent_id: agent_id.to_string(),
             });
         }
-        let handle = SessionHandle { metadata, paths };
+        let handle = SessionHandle::new(metadata, paths);
         let messages = handle.read_messages().await?;
         if handle.metadata.message_count != 0
             || !messages.is_empty()
@@ -933,10 +1259,31 @@ impl SessionStore {
                 agent_id: agent_id.to_string(),
             });
         }
-        let mut handle = SessionHandle { metadata, paths };
+        let mut handle = SessionHandle::new(metadata, paths);
+        handle.hydrate_provider_history().await?;
+        handle.initialize_background_completion_cursors().await?;
         let messages = handle.read_messages().await?;
         validate_and_reconcile_resume_metadata(&mut handle, &messages).await?;
         Ok(handle)
+    }
+
+    /// Resume 轻量预检只读取持久状态，不迁移历史或修补任何 cursor。
+    /// 最终一致性校验仍在取得目标 runtime lease 后由 `resume_runtime_session` 完成。
+    pub async fn read_existing_session_status(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+    ) -> Result<SessionStatus, SessionStoreError> {
+        let agent_home = self.agents_root.join(agent_id.as_str());
+        let paths = SessionPaths::new(&agent_home, session_id);
+        let metadata: SessionMetadata = read_yaml(&paths.session_yaml).await?;
+        if metadata.agent_id != *agent_id {
+            return Err(SessionStoreError::WrongAgent {
+                session_id: session_id.to_string(),
+                agent_id: agent_id.to_string(),
+            });
+        }
+        Ok(metadata.status)
     }
 
     pub async fn reopen_existing_session(
@@ -948,6 +1295,100 @@ impl SessionStore {
             let mut handle = self.open_existing_session(agent_id, session_id).await?;
             handle.mark_open(Utc::now()).await?;
             Ok(handle)
+        })
+        .await
+    }
+
+    /// 抢占并持续持有交互运行期锁，然后在锁内重读 metadata 决定恢复路径。
+    pub async fn resume_runtime_session(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+    ) -> Result<ResumedRuntimeSession, SessionStoreError> {
+        self.resume_runtime_session_inner(agent_id, session_id, true)
+            .await
+    }
+
+    /// TUI 切换先保留 Closed 状态，等 Supervisor 对账旧 Finalize job 后再 reopen。
+    pub async fn reserve_runtime_session(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+    ) -> Result<ResumedRuntimeSession, SessionStoreError> {
+        self.resume_runtime_session_inner(agent_id, session_id, false)
+            .await
+    }
+
+    async fn resume_runtime_session_inner(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+        open_closed: bool,
+    ) -> Result<ResumedRuntimeSession, SessionStoreError> {
+        self.with_session_cleanup_lock(agent_id, || async {
+            let agent_home = self.agents_root.join(agent_id.as_str());
+            let paths = SessionPaths::new(&agent_home, session_id);
+            let runtime_lease = self
+                .try_acquire_runtime_lease(&paths)
+                .await?
+                .ok_or_else(|| SessionStoreError::RuntimeLocked {
+                    session_id: session_id.to_string(),
+                })?;
+            let metadata: SessionMetadata = read_yaml(&paths.session_yaml).await?;
+            if metadata.agent_id != *agent_id {
+                return Err(SessionStoreError::WrongAgent {
+                    session_id: session_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                });
+            }
+            let mut session = if metadata.status == SessionStatus::Finalizing {
+                // Supervisor 接管成功前只校验 canonical history。provider history/cursor
+                // 迁移必须等 session 已经 Open，避免失败的 Resume 改变原 Finalize 输入。
+                let mut session = SessionHandle::new(metadata, paths);
+                let messages = session.read_messages().await?;
+                validate_and_reconcile_resume_metadata(&mut session, &messages).await?;
+                session
+            } else {
+                self.load_existing_session(agent_id, session_id).await?
+            };
+            if resumable_last_user_text(&session.paths).await?.is_none() {
+                return Err(SessionStoreError::NoRealUserInput {
+                    session_id: session_id.to_string(),
+                });
+            }
+            let kind = match session.metadata.status {
+                SessionStatus::Closed => {
+                    if open_closed {
+                        session.mark_open(Utc::now()).await?;
+                    }
+                    SessionResumeKind::Closed
+                }
+                SessionStatus::Open
+                    if session.metadata.closed_at.is_none()
+                        && session.metadata.finalized_at.is_none() =>
+                {
+                    SessionResumeKind::Interrupted
+                }
+                SessionStatus::Finalizing
+                    if session.metadata.closed_at.is_none()
+                        && session.metadata.finalized_at.is_none() =>
+                {
+                    // Finalizing reservation 只取得运行期所有权并重读/校验 metadata；真正的
+                    // takeover 与 Open 提交由 Supervisor 状态机完成。
+                    SessionResumeKind::Finalizing
+                }
+                status => {
+                    return Err(SessionStoreError::NotClosed {
+                        session_id: session_id.to_string(),
+                        status,
+                    });
+                }
+            };
+            Ok(ResumedRuntimeSession {
+                session,
+                runtime_lease,
+                kind,
+            })
         })
         .await
     }
@@ -1053,6 +1494,7 @@ pub fn extract_last_n_timeline_turns_from_journal(
             let assistant_text =
                 (!turn.assistant_text.trim().is_empty()).then(|| turn.assistant_text.clone());
             Some(HistoricalTimelineTurn {
+                turn_id: Some(turn.turn_id.clone()),
                 user_text,
                 canonical_user_content_hash: turn.canonical_user_content_hash.clone(),
                 assistant_text,
@@ -1106,6 +1548,16 @@ pub fn count_real_user_turns(messages: &[SessionMessage]) -> usize {
         .iter()
         .filter(|message| is_real_user_message(message))
         .count()
+}
+
+async fn resumable_last_user_text(
+    paths: &SessionPaths,
+) -> Result<Option<String>, SessionStoreError> {
+    let messages = read_messages_file(&paths.messages_jsonl).await?;
+    Ok(match extract_last_user_text(&messages) {
+        Some(text) => Some(text),
+        None => resumable_journal_last_user_text(paths).await,
+    })
 }
 
 async fn resumable_journal_last_user_text(paths: &SessionPaths) -> Option<String> {
@@ -1163,14 +1615,15 @@ async fn validate_and_reconcile_resume_metadata(
     }
     validate_resume_metadata_bounds(&handle.metadata, actual_count)?;
     if handle.metadata.message_count < actual_count {
-        let mut metadata = handle.read_metadata().await?;
-        metadata.message_count = actual_count;
-        if let Some(last) = messages.last() {
-            metadata.model = last.model.clone();
-        }
-        metadata.updated_at = Utc::now();
-        write_yaml_atomic(&handle.paths.session_yaml, &metadata).await?;
-        handle.metadata = metadata;
+        let model = messages
+            .last()
+            .map(|message| message.model.clone())
+            .unwrap_or_else(|| handle.metadata.model.clone());
+        // Resume repair 也可能与 Supervisor 收尾并发；必须在 session lock 内重读后只改
+        // message commit 字段，不能用预检时的旧 metadata 覆盖 status/cursor。
+        handle
+            .repair_committed_message_metadata(actual_count, model)
+            .await?;
     }
     Ok(())
 }
@@ -1228,9 +1681,13 @@ fn extract_last_user_text(messages: &[SessionMessage]) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn is_real_user_message(message: &SessionMessage) -> bool {
+pub(crate) fn is_real_user_message(message: &SessionMessage) -> bool {
     message.role == SessionMessageRole::User
         && !is_user_shell_command_message(message)
+        && !message
+            .content
+            .iter()
+            .any(|block| matches!(block, SessionContentBlock::ModelContext { .. }))
         && !message
             .content
             .iter()
@@ -1320,13 +1777,91 @@ fn truncate_for_resume_table(text: &str, max_chars: usize) -> String {
     out
 }
 
+async fn read_messages_file(path: &Path) -> Result<Vec<SessionMessage>, SessionStoreError> {
+    let raw = fs::read(path)
+        .await
+        .map_err(|error| SessionStoreError::io(path, error))?;
+    let mut messages = Vec::new();
+    let has_unterminated_tail = !raw.is_empty() && !raw.ends_with(b"\n");
+    let mut lines = raw.split(|byte| *byte == b'\n').enumerate().peekable();
+    while let Some((line_no, line)) = lines.next() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let message = match serde_json::from_slice(line) {
+            Ok(message) => message,
+            Err(_) if has_unterminated_tail && lines.peek().is_none() => {
+                log::warn!(
+                    target: "session",
+                    "忽略 messages.jsonl 未完整写入的末尾残行: path={path:?} line={}",
+                    line_no + 1
+                );
+                break;
+            }
+            Err(source) => {
+                return Err(SessionStoreError::JsonLine {
+                    line: line_no + 1,
+                    source,
+                });
+            }
+        };
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     pub metadata: SessionMetadata,
     pub paths: SessionPaths,
+    runtime_chain_id: ProviderRuntimeChainId,
+    inbox_fallback_scope: ProviderRuntimeFallbackScope,
+    runtime_fallback_scope: ProviderRuntimeFallbackScope,
 }
 
 impl SessionHandle {
+    pub(crate) fn new(metadata: SessionMetadata, paths: SessionPaths) -> Self {
+        let inbox_fallback_scope = ProviderRuntimeFallbackScope::new_root();
+        let runtime_fallback_scope = inbox_fallback_scope.new_child();
+        Self {
+            metadata,
+            paths,
+            runtime_chain_id: ProviderRuntimeChainId::new(),
+            inbox_fallback_scope,
+            runtime_fallback_scope,
+        }
+    }
+
+    pub(crate) fn runtime_chain_id(&self) -> ProviderRuntimeChainId {
+        self.runtime_chain_id
+    }
+
+    pub(crate) fn inbox_fallback_scope(&self) -> ProviderRuntimeFallbackScope {
+        self.inbox_fallback_scope.clone()
+    }
+
+    /// Inbox 自身写 session root；若 Main 已经确认 WS 不可用，后续 Inbox 也跳过 WS，
+    /// 并把这个运行期结论提升到 root，供当前与未来 Subagent 共同观察。
+    pub(crate) fn inbox_fallback_scope_for_request(&self) -> ProviderRuntimeFallbackScope {
+        let inbox_scope = self.inbox_fallback_scope();
+        if self.runtime_fallback_scope.websocket_sticky() {
+            inbox_scope.mark_websocket_sticky();
+        }
+        inbox_scope
+    }
+
+    pub(crate) fn runtime_fallback_scope(&self) -> ProviderRuntimeFallbackScope {
+        self.runtime_fallback_scope.clone()
+    }
+
+    pub(crate) fn replace_runtime_fallback_root(
+        &mut self,
+        inbox_fallback_scope: ProviderRuntimeFallbackScope,
+    ) {
+        self.runtime_fallback_scope = inbox_fallback_scope.new_child();
+        self.inbox_fallback_scope = inbox_fallback_scope;
+    }
+
     async fn lock_session(&self) -> Result<FileLockGuard, SessionStoreError> {
         FileLockGuard::lock_exclusive(&self.paths.session_lock)
             .await
@@ -1337,41 +1872,179 @@ impl SessionHandle {
     }
 
     pub async fn read_metadata(&self) -> Result<SessionMetadata, SessionStoreError> {
+        let mut metadata: SessionMetadata = read_yaml(&self.paths.session_yaml).await?;
+        let inline_history = metadata
+            .compaction
+            .as_mut()
+            .and_then(|compaction| compaction.provider_history.take());
+        let provider_history = match self.read_provider_history_file().await {
+            ProviderHistoryFile::Loaded(history) => Some(Box::new(history)),
+            ProviderHistoryFile::Missing => inline_history,
+            ProviderHistoryFile::Invalid(error) => {
+                log::warn!(
+                    target: "session",
+                    "忽略损坏的 provider history WAL，后续将从 canonical history 重建: session={} error={error}",
+                    metadata.id
+                );
+                None
+            }
+        };
+        if let Some(compaction) = metadata.compaction.as_mut() {
+            compaction.provider_history = provider_history;
+        }
+        Ok(metadata)
+    }
+
+    async fn read_metadata_light(&self) -> Result<SessionMetadata, SessionStoreError> {
         Ok(read_yaml(&self.paths.session_yaml).await?)
     }
 
-    pub async fn read_messages(&self) -> Result<Vec<SessionMessage>, SessionStoreError> {
-        let raw = fs::read(&self.paths.messages_jsonl)
-            .await
-            .map_err(|e| SessionStoreError::io(&self.paths.messages_jsonl, e))?;
-        let mut messages = Vec::new();
-        let has_unterminated_tail = !raw.is_empty() && !raw.ends_with(b"\n");
-        let mut lines = raw.split(|byte| *byte == b'\n').enumerate().peekable();
-        while let Some((line_no, line)) = lines.next() {
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
+    async fn hydrate_provider_history(&mut self) -> Result<(), SessionStoreError> {
+        let inline_history = self
+            .metadata
+            .compaction
+            .as_mut()
+            .and_then(|compaction| compaction.provider_history.take());
+        let provider_history = match self.read_provider_history_file().await {
+            ProviderHistoryFile::Loaded(history) => Some(Box::new(history)),
+            ProviderHistoryFile::Missing => {
+                if let Some(history) = inline_history {
+                    self.write_provider_history_file(Some(history.as_ref()))
+                        .await?;
+                    // SessionCompactionState 新格式不再序列化 history；重写一次即完成迁移。
+                    write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+                    Some(history)
+                } else {
+                    None
+                }
             }
-            let message: SessionMessage = match serde_json::from_slice(line) {
-                Ok(message) => message,
-                Err(_) if has_unterminated_tail && lines.peek().is_none() => {
-                    log::warn!(
-                        target: "session",
-                        "忽略 messages.jsonl 未完整写入的末尾残行: path={:?} line={}",
-                        self.paths.messages_jsonl,
-                        line_no + 1
-                    );
-                    break;
-                }
-                Err(source) => {
-                    return Err(SessionStoreError::JsonLine {
-                        line: line_no + 1,
-                        source,
-                    });
-                }
-            };
-            messages.push(message);
+            ProviderHistoryFile::Invalid(error) => {
+                log::warn!(
+                    target: "session",
+                    "忽略损坏的 provider history WAL，后续将从 canonical history 重建: session={} error={error}",
+                    self.metadata.id
+                );
+                let _ = fs::remove_file(&self.paths.provider_history_json).await;
+                // 即使旧 YAML 仍带内嵌副本，也遵循可用性优先：损坏 WAL 不做精确恢复。
+                write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+                None
+            }
+        };
+        if let Some(compaction) = self.metadata.compaction.as_mut() {
+            compaction.provider_history = provider_history;
         }
-        Ok(messages)
+        Ok(())
+    }
+
+    async fn initialize_background_completion_cursors(&mut self) -> Result<(), SessionStoreError> {
+        if self
+            .metadata
+            .provider_background_completion_until_seq
+            .is_some()
+            && self
+                .metadata
+                .recap_background_completion_until_seq
+                .is_some()
+        {
+            return Ok(());
+        }
+        // v0.2.3 的 Finalizing session 可能已有尚待恢复的 finalize checkpoint。
+        // 此时 recap cursor 必须保持缺失，直到 checkpoint 先完成应用；否则迁移到
+        // journal 尾端会改变 checkpoint 当时的 recap 输入。
+        let preserve_legacy_recap_cursor = self
+            .metadata
+            .recap_background_completion_until_seq
+            .is_none()
+            && self.metadata.status == SessionStatus::Finalizing
+            && self.read_finalize_checkpoint().await?.is_some();
+        let max_historical_seq = self.latest_background_completion_seq().await;
+        let mut changed = false;
+        if self
+            .metadata
+            .provider_background_completion_until_seq
+            .is_none()
+        {
+            self.metadata.provider_background_completion_until_seq = Some(max_historical_seq);
+            changed = true;
+        }
+        if self
+            .metadata
+            .recap_background_completion_until_seq
+            .is_none()
+            && !preserve_legacy_recap_cursor
+        {
+            self.metadata.recap_background_completion_until_seq = Some(max_historical_seq);
+            changed = true;
+        }
+        if changed {
+            write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn latest_background_completion_seq(&self) -> u64 {
+        self.read_turn_journal()
+            .await
+            .events
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    TurnJournalEventKind::BackgroundProcessCompleted { .. }
+                )
+            })
+            .map(|event| event.seq)
+            .max()
+            .unwrap_or(0)
+    }
+
+    async fn read_provider_history_file(&self) -> ProviderHistoryFile {
+        let bytes = match fs::read(&self.paths.provider_history_json).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return ProviderHistoryFile::Missing;
+            }
+            Err(error) => return ProviderHistoryFile::Invalid(error.to_string()),
+        };
+        match tokio::task::spawn_blocking(move || {
+            serde_json::from_slice::<CompactedProviderHistory>(&bytes)
+        })
+        .await
+        {
+            Ok(Ok(history)) => ProviderHistoryFile::Loaded(history),
+            Ok(Err(error)) => ProviderHistoryFile::Invalid(error.to_string()),
+            Err(error) => ProviderHistoryFile::Invalid(error.to_string()),
+        }
+    }
+
+    async fn write_provider_history_file(
+        &self,
+        history: Option<&CompactedProviderHistory>,
+    ) -> Result<(), SessionStoreError> {
+        let Some(history) = history else {
+            match fs::remove_file(&self.paths.provider_history_json).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(SessionStoreError::io(
+                        &self.paths.provider_history_json,
+                        error,
+                    ));
+                }
+            }
+            return Ok(());
+        };
+        let history = history.clone();
+        let encoded = tokio::task::spawn_blocking(move || serde_json::to_vec(&history))
+            .await
+            .map_err(|error| SessionStoreError::ProviderHistoryCodec(error.to_string()))?
+            .map_err(|error| SessionStoreError::ProviderHistoryCodec(error.to_string()))?;
+        write_text_atomic(&self.paths.provider_history_json, &encoded).await?;
+        Ok(())
+    }
+
+    pub async fn read_messages(&self) -> Result<Vec<SessionMessage>, SessionStoreError> {
+        read_messages_file(&self.paths.messages_jsonl).await
     }
 
     /// 为增量追加规范化 JSONL 尾部。
@@ -1511,7 +2184,7 @@ impl SessionHandle {
         }
 
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         if self.metadata.status != SessionStatus::Open || self.metadata.closed_at.is_some() {
             return Err(SessionStoreError::Closed(self.metadata.id.to_string()));
         }
@@ -1525,6 +2198,7 @@ impl SessionHandle {
                 content: message.content.clone(),
                 created_at: message.created_at,
                 model: message.model.clone(),
+                provider_replay: message.provider_replay.clone(),
             };
             jsonl.push_str(&serde_json::to_string(&stored)?);
             jsonl.push('\n');
@@ -1561,7 +2235,7 @@ impl SessionHandle {
 
         let message_count = start_index + messages.len();
         let metadata_result = async {
-            self.metadata = self.read_metadata().await?;
+            self.metadata = self.read_metadata_light().await?;
             self.metadata.message_count = message_count;
             if let Some(message) = messages.last() {
                 self.metadata.model = message.model.clone();
@@ -1590,7 +2264,7 @@ impl SessionHandle {
         model: impl Into<String>,
     ) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         self.metadata.message_count = message_count;
         self.metadata.model = model.into();
         self.metadata.updated_at = Utc::now();
@@ -1607,7 +2281,7 @@ impl SessionHandle {
         let model = model.as_ref();
         for message in messages {
             let role = SessionMessageRole::try_from(message.message.role.as_str())?;
-            next.push(NewSessionMessage::with_created_at_and_model(
+            let mut next_message = NewSessionMessage::with_created_at_and_model(
                 role,
                 message
                     .message
@@ -1618,7 +2292,9 @@ impl SessionHandle {
                     .collect(),
                 message.completed_at,
                 model,
-            ));
+            );
+            next_message.provider_replay = message.message.provider_replay.clone();
+            next.push(next_message);
         }
         self.append_messages(&next).await
     }
@@ -1663,6 +2339,32 @@ impl SessionHandle {
         Ok(())
     }
 
+    pub(crate) async fn discard_legacy_finalize_checkpoint_and_advance_recap_background_cursor(
+        &mut self,
+        seq: u64,
+    ) -> Result<(), SessionStoreError> {
+        let _guard = self.lock_session().await?;
+        match fs::remove_file(&self.paths.finalize_checkpoint_yaml).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SessionStoreError::io(
+                    &self.paths.finalize_checkpoint_yaml,
+                    error,
+                ));
+            }
+        }
+        self.metadata = self.read_metadata_light().await?;
+        let current = self
+            .metadata
+            .recap_background_completion_until_seq
+            .unwrap_or(0);
+        self.metadata.recap_background_completion_until_seq = Some(current.max(seq));
+        self.metadata.updated_at = Utc::now();
+        write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+        Ok(())
+    }
+
     pub async fn update_compaction(
         &mut self,
         compaction: SessionCompactionState,
@@ -1670,24 +2372,20 @@ impl SessionHandle {
         let _guard = self.lock_session().await?;
         let mut compaction = compaction;
         compaction.normalize_active_turn();
-        self.metadata = self.read_metadata().await?;
+        self.write_provider_history_file(compaction.provider_history.as_deref())
+            .await?;
+        self.metadata = self.read_metadata_light().await?;
         self.metadata.compaction = Some(compaction);
         self.metadata.updated_at = Utc::now();
         write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
         Ok(())
     }
 
-    pub async fn update_compaction_and_recapped_until(
-        &mut self,
-        compaction: SessionCompactionState,
-        recapped_until: usize,
-    ) -> Result<(), SessionStoreError> {
+    pub(crate) async fn clear_compaction(&mut self) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        let mut compaction = compaction;
-        compaction.normalize_active_turn();
-        self.metadata = self.read_metadata().await?;
-        self.metadata.compaction = Some(compaction);
-        self.metadata.recapped_until = self.metadata.recapped_until.max(recapped_until);
+        self.write_provider_history_file(None).await?;
+        self.metadata = read_yaml(&self.paths.session_yaml).await?;
+        self.metadata.compaction = None;
         self.metadata.updated_at = Utc::now();
         write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
         Ok(())
@@ -1698,8 +2396,24 @@ impl SessionHandle {
         recapped_until: usize,
     ) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         self.metadata.recapped_until = self.metadata.recapped_until.max(recapped_until);
+        self.metadata.updated_at = Utc::now();
+        write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn advance_provider_background_completion_until(
+        &mut self,
+        seq: u64,
+    ) -> Result<(), SessionStoreError> {
+        let _guard = self.lock_session().await?;
+        self.metadata = self.read_metadata_light().await?;
+        let current = self
+            .metadata
+            .provider_background_completion_until_seq
+            .unwrap_or(0);
+        self.metadata.provider_background_completion_until_seq = Some(current.max(seq));
         self.metadata.updated_at = Utc::now();
         write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
         Ok(())
@@ -1711,8 +2425,31 @@ impl SessionHandle {
         finalized_at: DateTime<Utc>,
     ) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         self.metadata.recapped_until = self.metadata.recapped_until.max(recapped_until);
+        self.metadata.status = SessionStatus::Closed;
+        self.metadata.finalized_at = Some(finalized_at);
+        self.metadata.closed_at = Some(finalized_at);
+        self.metadata.updated_at = finalized_at;
+        write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn recap_and_mark_finalized_with_background_cursor(
+        &mut self,
+        recapped_until: usize,
+        background_completion_until_seq: u64,
+        finalized_at: DateTime<Utc>,
+    ) -> Result<(), SessionStoreError> {
+        let _guard = self.lock_session().await?;
+        self.metadata = self.read_metadata_light().await?;
+        self.metadata.recapped_until = self.metadata.recapped_until.max(recapped_until);
+        let current = self
+            .metadata
+            .recap_background_completion_until_seq
+            .unwrap_or(0);
+        self.metadata.recap_background_completion_until_seq =
+            Some(current.max(background_completion_until_seq));
         self.metadata.status = SessionStatus::Closed;
         self.metadata.finalized_at = Some(finalized_at);
         self.metadata.closed_at = Some(finalized_at);
@@ -1726,7 +2463,7 @@ impl SessionHandle {
         finalized_at: DateTime<Utc>,
     ) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         self.metadata.status = SessionStatus::Closed;
         self.metadata.finalized_at = Some(finalized_at);
         self.metadata.closed_at = Some(finalized_at);
@@ -1740,7 +2477,7 @@ impl SessionHandle {
         updated_at: DateTime<Utc>,
     ) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         if self.metadata.finalized_at.is_some()
             || self.metadata.closed_at.is_some()
             || self.metadata.status != SessionStatus::Open
@@ -1755,12 +2492,22 @@ impl SessionHandle {
 
     pub async fn mark_open(&mut self, updated_at: DateTime<Utc>) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         if self.metadata.status == SessionStatus::Finalizing {
             return Err(SessionStoreError::Closed(self.metadata.id.to_string()));
         }
         if self.metadata.finalized_at.is_some() && self.metadata.status != SessionStatus::Closed {
             return Err(SessionStoreError::Closed(self.metadata.id.to_string()));
+        }
+        match fs::remove_file(&self.paths.finalize_checkpoint_yaml).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SessionStoreError::io(
+                    &self.paths.finalize_checkpoint_yaml,
+                    error,
+                ));
+            }
         }
         self.metadata.status = SessionStatus::Open;
         self.metadata.closed_at = None;
@@ -1770,9 +2517,34 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Resume takeover 已持久化 Recap job 后的单向状态提交。
+    ///
+    /// 它不删除共享 checkpoint；调用方必须先确认当前没有
+    /// Prepared/Applied checkpoint，否则应让原 Finalize 恢复并关闭。
+    pub(crate) async fn mark_open_after_finalize_takeover(
+        &mut self,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), SessionStoreError> {
+        let _guard = self.lock_session().await?;
+        self.metadata = self.read_metadata_light().await?;
+        if self.metadata.status != SessionStatus::Finalizing
+            || self.metadata.finalized_at.is_some()
+            || self.metadata.closed_at.is_some()
+        {
+            return Err(SessionStoreError::NotClosed {
+                session_id: self.metadata.id.to_string(),
+                status: self.metadata.status,
+            });
+        }
+        self.metadata.status = SessionStatus::Open;
+        self.metadata.updated_at = updated_at;
+        write_yaml_atomic(&self.paths.session_yaml, &self.metadata).await?;
+        Ok(())
+    }
+
     pub async fn mark_closed(&mut self, closed_at: DateTime<Utc>) -> Result<(), SessionStoreError> {
         let _guard = self.lock_session().await?;
-        self.metadata = self.read_metadata().await?;
+        self.metadata = self.read_metadata_light().await?;
         self.metadata.status = SessionStatus::Closed;
         self.metadata.closed_at = Some(closed_at);
         self.metadata.updated_at = closed_at;
@@ -1885,6 +2657,285 @@ frontier:
         assert!(cursor_without_summary.frontier.active_turn.is_none());
     }
 
+    #[tokio::test]
+    async fn provider_history_uses_independent_json_wal_and_stays_out_of_session_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("agents"));
+        let agent = agent_id("agent-a");
+        let mut session = store
+            .create_with_id_factory(&agent, "system", || session_id("session_1111aaaa"), 1)
+            .await
+            .unwrap();
+        let mut compaction =
+            SessionCompactionState::from_committed_summary(0, String::new(), Utc::now());
+        let expected = CompactedProviderHistory {
+            replay_identity: Some(ProviderReplayIdentity {
+                protocol: crate::api::ProviderReplayProtocol::OpenAiResponses,
+                model: "test-model".into(),
+            }),
+            recovery_turn_id: None,
+            recovery_base_message_count: None,
+            pending_turn: None,
+            canonical_message_until: 0,
+            messages: vec![SessionTurnMessage::user_text("hello")],
+        };
+        compaction.provider_history = Some(Box::new(expected.clone()));
+
+        session.update_compaction(compaction).await.unwrap();
+
+        let yaml = fs::read_to_string(&session.paths.session_yaml)
+            .await
+            .unwrap();
+        assert!(!yaml.contains("provider_history"));
+        let wal = fs::read_to_string(&session.paths.provider_history_json)
+            .await
+            .unwrap();
+        assert!(wal.contains("hello"));
+        let loaded = session
+            .read_metadata()
+            .await
+            .unwrap()
+            .compaction
+            .and_then(|state| state.provider_history)
+            .map(|history| *history)
+            .unwrap();
+        assert_eq!(loaded, expected);
+    }
+
+    #[tokio::test]
+    async fn corrupt_provider_history_wal_is_discarded_for_canonical_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("agents"));
+        let agent = agent_id("agent-a");
+        let session = store
+            .create_with_id_factory(&agent, "system", || session_id("session_2222bbbb"), 1)
+            .await
+            .unwrap();
+        write_text_atomic(&session.paths.provider_history_json, b"{broken")
+            .await
+            .unwrap();
+
+        let metadata = session.read_metadata().await.unwrap();
+
+        assert!(metadata
+            .compaction
+            .and_then(|state| state.provider_history)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_status_preflight_does_not_mutate_legacy_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("agents"));
+        let agent = agent_id("agent-a");
+        let mut session = store
+            .create_with_id_factory(&agent, "system", || session_id("session_2222cccd"), 1)
+            .await
+            .unwrap();
+        session.metadata.status = SessionStatus::Finalizing;
+        session.metadata.provider_background_completion_until_seq = None;
+        session.metadata.recap_background_completion_until_seq = None;
+        write_yaml_atomic(&session.paths.session_yaml, &session.metadata)
+            .await
+            .unwrap();
+        write_text_atomic(&session.paths.provider_history_json, b"{broken")
+            .await
+            .unwrap();
+        let yaml_before = fs::read(&session.paths.session_yaml).await.unwrap();
+        let provider_history_before = fs::read(&session.paths.provider_history_json)
+            .await
+            .unwrap();
+
+        let status = store
+            .read_existing_session_status(&agent, &session.metadata.id)
+            .await
+            .unwrap();
+
+        assert_eq!(status, SessionStatus::Finalizing);
+        assert_eq!(
+            fs::read(&session.paths.session_yaml).await.unwrap(),
+            yaml_before
+        );
+        assert_eq!(
+            fs::read(&session.paths.provider_history_json)
+                .await
+                .unwrap(),
+            provider_history_before
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_session_initializes_background_completion_cursors_at_historical_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("agents"));
+        let agent = agent_id("agent-a");
+        let mut session = store
+            .create_with_id_factory(&agent, "system", || session_id("session_3333cccc"), 1)
+            .await
+            .unwrap();
+        let mut writer = session.open_turn_journal_writer().await.unwrap();
+        writer
+            .append(
+                "turn_1",
+                Utc::now(),
+                TurnJournalEventKind::BackgroundProcessCompleted {
+                    tool_use_id: "toolu_old".into(),
+                    process_id: "oldproc1".into(),
+                    instance_id: 1,
+                    status: "finished".into(),
+                    exit_code: Some(0),
+                    signal: None,
+                    success: true,
+                },
+                TurnJournalFlush::Immediate,
+            )
+            .await
+            .unwrap();
+        drop(writer);
+        let historical_tail = session.read_turn_journal().await.events.last().unwrap().seq;
+        session.metadata.provider_background_completion_until_seq = None;
+        session.metadata.recap_background_completion_until_seq = None;
+        write_yaml_atomic(&session.paths.session_yaml, &session.metadata)
+            .await
+            .unwrap();
+
+        let loaded = store
+            .load_existing_session(&agent, &session.metadata.id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            loaded.metadata.provider_background_completion_until_seq,
+            Some(historical_tail)
+        );
+        assert_eq!(
+            loaded.metadata.recap_background_completion_until_seq,
+            Some(historical_tail)
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_finalizing_session_with_checkpoint_defers_recap_cursor_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("agents"));
+        let agent = agent_id("agent-a");
+        let mut session = store
+            .create_with_id_factory(&agent, "system", || session_id("session_5555eeee"), 1)
+            .await
+            .unwrap();
+        let mut writer = session.open_turn_journal_writer().await.unwrap();
+        writer
+            .append(
+                "turn_1",
+                Utc::now(),
+                TurnJournalEventKind::BackgroundProcessCompleted {
+                    tool_use_id: "toolu_legacy".into(),
+                    process_id: "legacyproc1".into(),
+                    instance_id: 1,
+                    status: "finished".into(),
+                    exit_code: Some(0),
+                    signal: None,
+                    success: true,
+                },
+                TurnJournalFlush::Immediate,
+            )
+            .await
+            .unwrap();
+        drop(writer);
+        let historical_tail = session.latest_background_completion_seq().await;
+        session.metadata.status = SessionStatus::Finalizing;
+        session.metadata.provider_background_completion_until_seq = None;
+        session.metadata.recap_background_completion_until_seq = None;
+        write_yaml_atomic(&session.paths.session_yaml, &session.metadata)
+            .await
+            .unwrap();
+        session
+            .write_finalize_checkpoint(&FinalizeCheckpoint {
+                analysis_claims: Some(Vec::new()),
+                applied_claims: Vec::new(),
+                warnings: Vec::new(),
+                recap_start_index: 0,
+                recap_end_index: 0,
+                recap_segment_hash: "legacy-hash".into(),
+                prepared_claims: Vec::new(),
+                expected_claim_revisions: Vec::new(),
+                prepared_disputes: Vec::new(),
+                used_claim_ids: Vec::new(),
+                trace_text: "legacy frozen trace".into(),
+                trace_created_at: Utc::now(),
+                trace_id: None,
+                status: FinalizeCheckpointStatus::Prepared,
+            })
+            .await
+            .unwrap();
+
+        let loaded = store
+            .load_existing_session(&agent, &session.metadata.id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            loaded.metadata.provider_background_completion_until_seq,
+            Some(historical_tail)
+        );
+        assert_eq!(loaded.metadata.recap_background_completion_until_seq, None);
+    }
+
+    #[tokio::test]
+    async fn selected_legacy_session_migrates_inline_provider_history_to_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("agents"));
+        let agent = agent_id("agent-a");
+        let mut session = store
+            .create_with_id_factory(&agent, "system", || session_id("session_4444dddd"), 1)
+            .await
+            .unwrap();
+        let expected = CompactedProviderHistory {
+            replay_identity: None,
+            recovery_turn_id: None,
+            recovery_base_message_count: None,
+            pending_turn: None,
+            canonical_message_until: 0,
+            messages: vec![SessionTurnMessage::user_text("legacy exact window")],
+        };
+        session.metadata.compaction = Some(SessionCompactionState::from_committed_summary(
+            0,
+            String::new(),
+            Utc::now(),
+        ));
+        let mut legacy_yaml = serde_yaml_ng::to_string(&session.metadata).unwrap();
+        legacy_yaml.push_str("  provider_history:\n");
+        for line in serde_yaml_ng::to_string(&expected).unwrap().lines() {
+            legacy_yaml.push_str("    ");
+            legacy_yaml.push_str(line);
+            legacy_yaml.push('\n');
+        }
+        write_text_atomic(&session.paths.session_yaml, legacy_yaml.as_bytes())
+            .await
+            .unwrap();
+
+        let loaded = store
+            .load_existing_session(&agent, &session.metadata.id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            loaded
+                .metadata
+                .compaction
+                .as_ref()
+                .and_then(|state| state.provider_history.as_deref()),
+            Some(&expected)
+        );
+        assert!(fs::try_exists(&loaded.paths.provider_history_json)
+            .await
+            .unwrap());
+        let migrated_yaml = fs::read_to_string(&loaded.paths.session_yaml)
+            .await
+            .unwrap();
+        assert!(!migrated_yaml.contains("provider_history"));
+    }
+
     #[test]
     fn resume_table_text_excludes_media_blocks() {
         let blocks = vec![
@@ -1917,6 +2968,22 @@ frontier:
         );
         // filename 为 None 时序列化省略字段，与旧格式一致
         assert_eq!(serde_json::to_string(&back).unwrap(), legacy);
+    }
+
+    #[test]
+    fn invalid_tool_use_round_trips_without_raw_arguments() {
+        let block = SessionContentBlock::InvalidToolUse {
+            id: "call_bad".into(),
+            name: "file_read".into(),
+            error: "function_call.arguments 不是合法 JSON: expected value at line 1 column 13"
+                .into(),
+        };
+
+        let encoded = serde_json::to_string(&block).unwrap();
+        let decoded: SessionContentBlock = serde_json::from_str(&encoded).unwrap();
+
+        assert_eq!(decoded, block);
+        assert!(!encoded.contains("unfinished secret arguments"));
     }
 
     #[tokio::test]
@@ -1954,6 +3021,118 @@ frontier:
             .unwrap();
         assert!(raw.contains(r#""created_at":"2026-06-17T09:33:03.718103Z""#));
         assert!(raw.contains(r#""created_at":"2026-06-17T09:33:05.123456Z""#));
+    }
+
+    #[tokio::test]
+    async fn provider_replay_round_trips_with_unknown_item_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let mut handle = store
+            .create_with_id_factory(&agent, "system", || session_id("session_aaaaaaab"), 1)
+            .await
+            .unwrap();
+        let items = vec![serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "opaque-value",
+            "vendor_extension": {"future": true}
+        })];
+        let message = crate::api::SessionTurnMessage::assistant_text("done").with_provider_replay(
+            ProviderReplayState::OpenAiResponses {
+                model: Some("test-model".into()),
+                items: items.clone(),
+            },
+        );
+
+        handle
+            .append_session_turn_messages(
+                &[CompletedSessionTurnMessage::new(message, Utc::now())],
+                "test-model",
+            )
+            .await
+            .unwrap();
+
+        let stored = handle.read_messages().await.unwrap();
+        assert_eq!(
+            stored[0].provider_replay,
+            Some(ProviderReplayState::OpenAiResponses {
+                model: Some("test-model".into()),
+                items: items.clone()
+            })
+        );
+        let raw = tokio::fs::read_to_string(&handle.paths.messages_jsonl)
+            .await
+            .unwrap();
+        assert!(raw.contains(r#""protocol":"openai_responses""#));
+        assert!(raw.contains(r#""vendor_extension""#));
+    }
+
+    #[tokio::test]
+    async fn anthropic_provider_replay_round_trips_raw_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let mut handle = store
+            .create_with_id_factory(&agent, "system", || session_id("session_aaaaaaac"), 1)
+            .await
+            .unwrap();
+        let messages = vec![serde_json::json!({
+            "role":"assistant",
+            "content":[{
+                "type":"thinking",
+                "thinking":"private",
+                "signature":"opaque",
+                "vendor_extension":{"future":true}
+            }]
+        })];
+        let message = crate::api::SessionTurnMessage::assistant_text("done").with_provider_replay(
+            ProviderReplayState::AnthropicMessages {
+                model: "test-model".into(),
+                messages: messages.clone(),
+            },
+        );
+
+        handle
+            .append_session_turn_messages(
+                &[CompletedSessionTurnMessage::new(message, Utc::now())],
+                "test-model",
+            )
+            .await
+            .unwrap();
+
+        let stored = handle.read_messages().await.unwrap();
+        assert_eq!(
+            stored[0].provider_replay,
+            Some(ProviderReplayState::AnthropicMessages {
+                model: "test-model".into(),
+                messages,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_responses_replay_without_model_remains_readable_but_unbound() {
+        let raw = r#"{"index":0,"role":"assistant","content":[{"type":"text","text":"done"}],"provider_replay":{"protocol":"openai_responses","items":[{"type":"reasoning","encrypted_content":"opaque"}]},"created_at":"2026-06-17T09:33:05Z","model":"test-model"}"#;
+
+        let message: SessionMessage = serde_json::from_str(raw).unwrap();
+
+        assert!(matches!(
+            message.provider_replay,
+            Some(ProviderReplayState::OpenAiResponses { model: None, .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_session_message_without_provider_replay_stays_readable() {
+        let legacy = r#"{"index":0,"role":"assistant","content":[{"type":"text","text":"done"}],"created_at":"2026-06-17T09:33:05Z","model":"test-model"}"#;
+
+        let message: SessionMessage = serde_json::from_str(legacy).unwrap();
+
+        assert_eq!(message.provider_replay, None);
+        assert!(!serde_json::to_string(&message)
+            .unwrap()
+            .contains("provider_replay"));
     }
 
     #[tokio::test]
@@ -2250,10 +3429,14 @@ frontier:
             .await
             .unwrap();
         let checkpoint = FinalizeCheckpoint {
+            analysis_claims: Some(Vec::new()),
+            applied_claims: Vec::new(),
+            warnings: Vec::new(),
             recap_start_index: 0,
             recap_end_index: 2,
             recap_segment_hash: "hash".into(),
             prepared_claims: Vec::new(),
+            expected_claim_revisions: Vec::new(),
             prepared_disputes: Vec::new(),
             used_claim_ids: vec![ClaimId::random()],
             trace_text: "trace text".into(),
@@ -2266,6 +3449,37 @@ frontier:
         let stored = handle.read_finalize_checkpoint().await.unwrap();
 
         assert_eq!(stored, Some(checkpoint));
+    }
+
+    #[test]
+    fn legacy_finalize_checkpoint_without_claim_revisions_deserializes() {
+        let checkpoint = FinalizeCheckpoint {
+            analysis_claims: None,
+            applied_claims: Vec::new(),
+            warnings: Vec::new(),
+            recap_start_index: 0,
+            recap_end_index: 2,
+            recap_segment_hash: "hash".into(),
+            prepared_claims: Vec::new(),
+            expected_claim_revisions: Vec::new(),
+            prepared_disputes: Vec::new(),
+            used_claim_ids: Vec::new(),
+            trace_text: "trace text".into(),
+            trace_created_at: Utc::now(),
+            trace_id: None,
+            status: FinalizeCheckpointStatus::Prepared,
+        };
+        let mut encoded = serde_yaml_ng::to_value(&checkpoint).unwrap();
+        encoded
+            .as_mapping_mut()
+            .unwrap()
+            .remove(serde_yaml_ng::Value::String(
+                "expected_claim_revisions".into(),
+            ));
+
+        let decoded: FinalizeCheckpoint = serde_yaml_ng::from_value(encoded).unwrap();
+
+        assert_eq!(decoded, checkpoint);
     }
 
     #[tokio::test]
@@ -2374,12 +3588,14 @@ frontier:
         )
         .await;
         handle
-            .update_compaction_and_recapped_until(
-                SessionCompactionState::from_committed_summary(1, "summary".into(), Utc::now()),
-                2,
-            )
+            .update_compaction(SessionCompactionState::from_committed_summary(
+                1,
+                "summary".into(),
+                Utc::now(),
+            ))
             .await
             .unwrap();
+        handle.advance_recapped_until(2).await.unwrap();
         handle.mark_finalized(Utc::now()).await.unwrap();
 
         handle.mark_open(Utc::now()).await.unwrap();
@@ -2419,7 +3635,7 @@ frontier:
     }
 
     #[tokio::test]
-    async fn list_resumable_sessions_includes_finalized_closed_and_filters_open_empty_finalizing_other_agent(
+    async fn list_resumable_sessions_includes_closed_interrupted_and_finalizing_but_filters_empty_other_agent(
     ) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().to_path_buf());
@@ -2518,23 +3734,26 @@ frontier:
 
         let session_ids = sessions
             .iter()
-            .map(|session| session.metadata.id.clone())
+            .map(|session| session.id.clone())
             .collect::<Vec<_>>();
         assert_eq!(
             session_ids,
             vec![
                 session_id("session_ffffffff"),
+                session_id("session_eeeeeeee"),
+                session_id("session_bbbbbbbb"),
                 session_id("session_aaaaaaaa")
             ]
         );
         assert_eq!(sessions[0].last_user_text.as_deref(), Some("finalized a"));
-        assert_eq!(sessions[1].last_user_text.as_deref(), Some("closed a"));
+        assert_eq!(sessions[1].last_user_text.as_deref(), Some("finalizing a"));
+        assert_eq!(sessions[1].status, SessionStatus::Finalizing);
+        assert_eq!(sessions[2].last_user_text.as_deref(), Some("open a"));
+        assert_eq!(sessions[2].status, SessionStatus::Open);
+        assert_eq!(sessions[3].last_user_text.as_deref(), Some("closed a"));
         assert!(!session_ids
             .iter()
             .any(|id| id == &session_id("session_99999999")));
-        assert!(!session_ids
-            .iter()
-            .any(|id| id == &session_id("session_bbbbbbbb")));
     }
 
     #[tokio::test]
@@ -2564,7 +3783,7 @@ frontier:
         let sessions = store.list_resumable_sessions(&agent).await.unwrap();
 
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].metadata.id, resumable_id);
+        assert_eq!(sessions[0].id, resumable_id);
     }
 
     #[tokio::test]
@@ -2586,6 +3805,44 @@ frontier:
             error,
             SessionStoreError::Storage(StorageError::Decode { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn list_resumable_sessions_does_not_decode_legacy_inline_provider_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let mut session = create_session(
+            &store,
+            &agent,
+            session_id("session_aaaaaaaa"),
+            Utc::now(),
+            &[NewSessionMessage::text(
+                SessionMessageRole::User,
+                "legacy resumable",
+            )],
+            true,
+        )
+        .await;
+        session.metadata.compaction = Some(SessionCompactionState::from_committed_summary(
+            0,
+            String::new(),
+            Utc::now(),
+        ));
+        let mut legacy_yaml = serde_yaml_ng::to_string(&session.metadata).unwrap();
+        legacy_yaml.push_str("  provider_history: not-a-valid-provider-history\n");
+        write_text_atomic(&session.paths.session_yaml, legacy_yaml.as_bytes())
+            .await
+            .unwrap();
+
+        let sessions = store.list_resumable_sessions(&agent).await.unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, session.metadata.id);
+        assert_eq!(
+            sessions[0].last_user_text.as_deref(),
+            Some("legacy resumable")
+        );
     }
 
     #[tokio::test]
@@ -2639,7 +3896,7 @@ frontier:
         let sessions = store.list_resumable_sessions(&agent).await.unwrap();
 
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].metadata.id, session_id("session_aaaaaaaa"));
+        assert_eq!(sessions[0].id, session_id("session_aaaaaaaa"));
         assert_eq!(
             sessions[0].last_user_text.as_deref(),
             Some("journal only request")
@@ -2647,7 +3904,7 @@ frontier:
     }
 
     #[tokio::test]
-    async fn list_resumable_sessions_filters_open_journal_only_session_and_direct_open_rejects() {
+    async fn list_resumable_sessions_includes_unlocked_open_journal_session_but_skips_locked() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().to_path_buf());
         let agent = agent_id("agent-a");
@@ -2675,19 +3932,22 @@ frontier:
             .unwrap();
 
         let sessions = store.list_resumable_sessions(&agent).await.unwrap();
-        let err = store
-            .open_existing_session(&agent, &session_id("session_aaaaaaaa"))
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].status, SessionStatus::Open);
+        assert_eq!(
+            sessions[0].last_user_text.as_deref(),
+            Some("open session request")
+        );
+
+        let runtime_lease = FileLockGuard::try_lock_exclusive(&session.paths.runtime_lock)
             .await
-            .unwrap_err();
+            .unwrap()
+            .unwrap();
+        let sessions = store.list_resumable_sessions(&agent).await.unwrap();
+        drop(runtime_lease);
 
         assert!(sessions.is_empty());
-        assert!(matches!(
-            err,
-            SessionStoreError::NotClosed {
-                status: SessionStatus::Open,
-                ..
-            }
-        ));
     }
 
     #[tokio::test]
@@ -2722,8 +3982,8 @@ frontier:
 
         let sessions = store.list_resumable_sessions(&agent).await.unwrap();
 
-        assert_eq!(sessions[0].metadata.id, session_id("session_bbbbbbbb"));
-        assert_eq!(sessions[1].metadata.id, session_id("session_aaaaaaaa"));
+        assert_eq!(sessions[0].id, session_id("session_bbbbbbbb"));
+        assert_eq!(sessions[1].id, session_id("session_aaaaaaaa"));
     }
 
     #[tokio::test]
@@ -2737,6 +3997,359 @@ frontier:
         let err = store.open_existing_session(&agent, &id).await.unwrap_err();
 
         assert!(matches!(err, SessionStoreError::NotClosed { .. }));
+    }
+
+    #[tokio::test]
+    async fn resume_runtime_session_recovers_unlocked_open_without_clearing_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let session = create_session(
+            &store,
+            &agent,
+            id.clone(),
+            Utc::now(),
+            &[NewSessionMessage::text(
+                SessionMessageRole::User,
+                "interrupted request",
+            )],
+            false,
+        )
+        .await;
+        write_text_atomic(
+            &session.paths.finalize_checkpoint_yaml,
+            b"checkpoint: keep\n",
+        )
+        .await
+        .unwrap();
+
+        let resumed = store.resume_runtime_session(&agent, &id).await.unwrap();
+
+        assert_eq!(resumed.kind, SessionResumeKind::Interrupted);
+        assert_eq!(resumed.session.metadata.status, SessionStatus::Open);
+        assert_eq!(
+            fs::read_to_string(&resumed.session.paths.finalize_checkpoint_yaml)
+                .await
+                .unwrap(),
+            "checkpoint: keep\n"
+        );
+        assert!(store
+            .list_resumable_sessions(&agent)
+            .await
+            .unwrap()
+            .is_empty());
+        let error = store.resume_runtime_session(&agent, &id).await.unwrap_err();
+        assert!(matches!(error, SessionStoreError::RuntimeLocked { .. }));
+
+        drop(resumed);
+        assert_eq!(
+            store.list_resumable_sessions(&agent).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_runtime_session_reopens_closed_and_clears_old_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let session = create_session(
+            &store,
+            &agent,
+            id.clone(),
+            Utc::now(),
+            &[NewSessionMessage::text(SessionMessageRole::User, "closed")],
+            true,
+        )
+        .await;
+        write_text_atomic(
+            &session.paths.finalize_checkpoint_yaml,
+            b"checkpoint: old\n",
+        )
+        .await
+        .unwrap();
+
+        let resumed = store.resume_runtime_session(&agent, &id).await.unwrap();
+
+        assert_eq!(resumed.kind, SessionResumeKind::Closed);
+        assert_eq!(resumed.session.metadata.status, SessionStatus::Open);
+        assert!(matches!(
+            fs::metadata(&resumed.session.paths.finalize_checkpoint_yaml).await,
+            Err(error) if error.kind() == ErrorKind::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn reserve_runtime_session_keeps_closed_until_supervisor_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let session = create_session(
+            &store,
+            &agent,
+            id.clone(),
+            Utc::now(),
+            &[NewSessionMessage::text(SessionMessageRole::User, "closed")],
+            true,
+        )
+        .await;
+        write_text_atomic(
+            &session.paths.finalize_checkpoint_yaml,
+            b"checkpoint: old\n",
+        )
+        .await
+        .unwrap();
+
+        let reserved = store.reserve_runtime_session(&agent, &id).await.unwrap();
+
+        assert_eq!(reserved.kind, SessionResumeKind::Closed);
+        assert_eq!(reserved.session.metadata.status, SessionStatus::Closed);
+        assert_eq!(
+            fs::read_to_string(&reserved.session.paths.finalize_checkpoint_yaml)
+                .await
+                .unwrap(),
+            "checkpoint: old\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_runtime_session_reserves_finalizing_without_opening_or_clearing_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let mut session = create_session(
+            &store,
+            &agent,
+            id.clone(),
+            Utc::now(),
+            &[NewSessionMessage::text(
+                SessionMessageRole::User,
+                "finalizing",
+            )],
+            false,
+        )
+        .await;
+        session.mark_finalizing(Utc::now()).await.unwrap();
+        session.metadata.provider_background_completion_until_seq = None;
+        session.metadata.recap_background_completion_until_seq = None;
+        write_yaml_atomic(&session.paths.session_yaml, &session.metadata)
+            .await
+            .unwrap();
+        write_text_atomic(&session.paths.provider_history_json, b"{broken")
+            .await
+            .unwrap();
+        write_text_atomic(
+            &session.paths.finalize_checkpoint_yaml,
+            b"checkpoint: keep\n",
+        )
+        .await
+        .unwrap();
+        let metadata_before = fs::read(&session.paths.session_yaml).await.unwrap();
+        let provider_history_before = fs::read(&session.paths.provider_history_json)
+            .await
+            .unwrap();
+
+        let resumed = store.resume_runtime_session(&agent, &id).await.unwrap();
+
+        assert_eq!(resumed.kind, SessionResumeKind::Finalizing);
+        assert_eq!(resumed.session.metadata.status, SessionStatus::Finalizing);
+        assert_eq!(
+            fs::read(&session.paths.session_yaml).await.unwrap(),
+            metadata_before
+        );
+        assert_eq!(
+            fs::read(&session.paths.provider_history_json)
+                .await
+                .unwrap(),
+            provider_history_before
+        );
+        assert_eq!(
+            fs::read_to_string(&resumed.session.paths.finalize_checkpoint_yaml)
+                .await
+                .unwrap(),
+            "checkpoint: keep\n"
+        );
+        let error = store.resume_runtime_session(&agent, &id).await.unwrap_err();
+        assert!(matches!(error, SessionStoreError::RuntimeLocked { .. }));
+        drop(resumed);
+        assert!(
+            FileLockGuard::try_lock_exclusive(&session.paths.runtime_lock)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_runtime_session_rejects_empty_open_and_closed_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let open_id = session_id("session_aaaaaaaa");
+        let closed_id = session_id("session_bbbbbbbb");
+        let open = create_session(&store, &agent, open_id.clone(), Utc::now(), &[], false).await;
+        let closed = create_session(&store, &agent, closed_id.clone(), Utc::now(), &[], true).await;
+
+        for id in [&open_id, &closed_id] {
+            let error = store.resume_runtime_session(&agent, id).await.unwrap_err();
+            assert!(matches!(error, SessionStoreError::NoRealUserInput { .. }));
+        }
+
+        assert_eq!(
+            open.read_metadata().await.unwrap().status,
+            SessionStatus::Open
+        );
+        assert_eq!(
+            closed.read_metadata().await.unwrap().status,
+            SessionStatus::Closed
+        );
+        assert!(FileLockGuard::try_lock_exclusive(&open.paths.runtime_lock)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(
+            FileLockGuard::try_lock_exclusive(&closed.paths.runtime_lock)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_session_creation_holds_lock_until_lease_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let mut runtime = store
+            .create_runtime_with_metadata_id_factory(
+                &agent,
+                "system",
+                "tui",
+                "test-model",
+                || id.clone(),
+                1,
+            )
+            .await
+            .unwrap();
+        runtime
+            .session
+            .append_messages(&[NewSessionMessage::text(
+                SessionMessageRole::User,
+                "active request",
+            )])
+            .await
+            .unwrap();
+
+        assert!(store
+            .list_resumable_sessions(&agent)
+            .await
+            .unwrap()
+            .is_empty());
+        drop(runtime);
+        assert_eq!(
+            store.list_resumable_sessions(&agent).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_lease_keeps_runtime_lock_after_app_owner_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let session = create_session(
+            &store,
+            &agent,
+            id.clone(),
+            Utc::now(),
+            &[NewSessionMessage::text(
+                SessionMessageRole::User,
+                "interrupted request",
+            )],
+            false,
+        )
+        .await;
+        let resumed = store.resume_runtime_session(&agent, &id).await.unwrap();
+        let worker_lease = resumed.runtime_lease.clone_for_worker();
+
+        drop(resumed);
+        assert!(
+            FileLockGuard::try_lock_exclusive(&session.paths.runtime_lock)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        drop(worker_lease);
+        assert!(
+            FileLockGuard::try_lock_exclusive(&session.paths.runtime_lock)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_creates_new_runtime_chain_while_handle_clone_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let original = create_session(&store, &agent, id.clone(), Utc::now(), &[], true).await;
+        let original_chain = original.runtime_chain_id();
+        assert_eq!(original.clone().runtime_chain_id(), original_chain);
+
+        let resumed = store.open_existing_session(&agent, &id).await.unwrap();
+
+        assert_ne!(resumed.runtime_chain_id(), original_chain);
+    }
+
+    #[tokio::test]
+    async fn session_inbox_sticky_is_shared_but_actor_local_sticky_is_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let handle = create_session(&store, &agent, id, Utc::now(), &[], false).await;
+        let inbox = handle.inbox_fallback_scope();
+        let main = handle.runtime_fallback_scope();
+        let subagent = inbox.new_child();
+
+        main.mark_websocket_sticky();
+        assert!(main.websocket_sticky());
+        assert!(!subagent.websocket_sticky());
+
+        inbox.mark_websocket_sticky();
+        assert!(main.websocket_sticky());
+        assert!(subagent.websocket_sticky());
+    }
+
+    #[tokio::test]
+    async fn later_inbox_promotes_main_sticky_to_session_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let agent = agent_id("agent-a");
+        let id = session_id("session_aaaaaaaa");
+        let handle = create_session(&store, &agent, id, Utc::now(), &[], false).await;
+        let inbox = handle.inbox_fallback_scope();
+        let main = handle.runtime_fallback_scope();
+        let subagent = inbox.new_child();
+
+        main.mark_websocket_sticky();
+        assert!(!inbox.websocket_sticky());
+        assert!(!subagent.websocket_sticky());
+
+        let request_scope = handle.inbox_fallback_scope_for_request();
+
+        assert!(request_scope.websocket_sticky());
+        assert!(inbox.websocket_sticky());
+        assert!(subagent.websocket_sticky());
     }
 
     #[tokio::test]
@@ -2820,12 +4433,14 @@ frontier:
         )
         .await;
         handle
-            .update_compaction_and_recapped_until(
-                SessionCompactionState::from_committed_summary(1, "summary".into(), Utc::now()),
-                2,
-            )
+            .update_compaction(SessionCompactionState::from_committed_summary(
+                1,
+                "summary".into(),
+                Utc::now(),
+            ))
             .await
             .unwrap();
+        handle.advance_recapped_until(2).await.unwrap();
         handle.mark_closed(Utc::now()).await.unwrap();
 
         let reopened = store.reopen_existing_session(&agent, &id).await.unwrap();
@@ -2846,7 +4461,7 @@ frontier:
     }
 
     #[tokio::test]
-    async fn reopen_existing_session_allows_finalized_session_and_preserves_recap_pointer() {
+    async fn reopen_existing_session_clears_previous_finalize_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().to_path_buf());
         let agent = agent_id("agent-a");
@@ -2864,17 +4479,23 @@ frontier:
         )
         .await;
         handle
-            .update_compaction_and_recapped_until(
-                SessionCompactionState::from_committed_summary(1, "summary".into(), Utc::now()),
-                2,
-            )
+            .update_compaction(SessionCompactionState::from_committed_summary(
+                1,
+                "summary".into(),
+                Utc::now(),
+            ))
             .await
             .unwrap();
+        handle.advance_recapped_until(2).await.unwrap();
         let checkpoint = FinalizeCheckpoint {
+            analysis_claims: Some(Vec::new()),
+            applied_claims: Vec::new(),
+            warnings: Vec::new(),
             recap_start_index: 0,
             recap_end_index: 2,
             recap_segment_hash: "hash".into(),
             prepared_claims: Vec::new(),
+            expected_claim_revisions: Vec::new(),
             prepared_disputes: Vec::new(),
             used_claim_ids: vec![ClaimId::random()],
             trace_text: "trace result".into(),
@@ -2900,10 +4521,7 @@ frontier:
                 .committed_message_until(),
             1
         );
-        assert_eq!(
-            reopened.read_finalize_checkpoint().await.unwrap(),
-            Some(checkpoint)
-        );
+        assert_eq!(reopened.read_finalize_checkpoint().await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -3044,7 +4662,7 @@ frontier:
         let sessions = store.list_resumable_sessions(&agent).await.unwrap();
 
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].metadata.id, session_id("session_cccccccc"));
+        assert_eq!(sessions[0].id, session_id("session_cccccccc"));
         assert_eq!(sessions[0].last_user_text.as_deref(), Some("real user"));
     }
 
@@ -3136,6 +4754,7 @@ frontier:
                 content: vec![SessionContentBlock::text("real user")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -3143,6 +4762,7 @@ frontier:
                 content: vec![SessionContentBlock::tool_result("toolu_1", "tool output")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
 
@@ -3161,6 +4781,7 @@ frontier:
                 content: vec![SessionContentBlock::text("real user")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -3170,6 +4791,7 @@ frontier:
                 )],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
 
@@ -3188,6 +4810,7 @@ frontier:
                 content: vec![SessionContentBlock::text("first")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -3195,6 +4818,7 @@ frontier:
                 content: vec![SessionContentBlock::text("assistant")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 2,
@@ -3202,6 +4826,7 @@ frontier:
                 content: vec![SessionContentBlock::tool_result("toolu_1", "tool output")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 3,
@@ -3209,10 +4834,46 @@ frontier:
                 content: vec![SessionContentBlock::text("second")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
 
         assert_eq!(count_real_user_turns(&messages), 2);
+    }
+
+    #[test]
+    fn model_context_is_not_a_real_or_resumable_user_turn() {
+        let messages = vec![
+            SessionMessage {
+                index: 0,
+                role: SessionMessageRole::User,
+                content: vec![SessionContentBlock::text("real user")],
+                created_at: Utc::now(),
+                model: "test-model".into(),
+                provider_replay: None,
+            },
+            SessionMessage {
+                index: 1,
+                role: SessionMessageRole::User,
+                content: vec![SessionContentBlock::ModelContext {
+                    source: ModelContextSource::Runtime,
+                    fingerprint: "sha256-v1:test".into(),
+                    text: "<runtime_context>hidden</runtime_context>".into(),
+                }],
+                created_at: Utc::now(),
+                model: "test-model".into(),
+                provider_replay: None,
+            },
+        ];
+
+        assert_eq!(count_real_user_turns(&messages), 1);
+        assert_eq!(
+            extract_last_user_text(&messages).as_deref(),
+            Some("real user")
+        );
+        let turns = extract_last_n_timeline_turns(&messages, 5);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_text, "real user");
     }
 
     #[test]
@@ -3224,6 +4885,7 @@ frontier:
                 content: vec![SessionContentBlock::text("first")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -3233,6 +4895,7 @@ frontier:
                 )],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 2,
@@ -3240,6 +4903,7 @@ frontier:
                 content: vec![SessionContentBlock::text("second")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
 
@@ -3256,6 +4920,7 @@ frontier:
                 content: vec![SessionContentBlock::text(format!("user {i}"))],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             });
             messages.push(SessionMessage {
                 index: i * 2 + 1,
@@ -3263,6 +4928,7 @@ frontier:
                 content: vec![SessionContentBlock::text(format!("assistant {i}"))],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             });
         }
 
@@ -3286,6 +4952,7 @@ frontier:
                 original_user_request: Some("failed user".into()),
                 canonical_user_content_hash: None,
                 canonical_user_first_text: None,
+                model_context: Vec::new(),
                 skill_instructions: Vec::new(),
                 compaction_assets: Vec::new(),
                 assistant_text: "partial assistant".into(),
@@ -3323,6 +4990,7 @@ frontier:
             ],
             created_at: Utc::now(),
             model: "test-model".into(),
+            provider_replay: None,
         }];
 
         let turns = extract_last_n_turns(&messages, 1);
@@ -3340,6 +5008,7 @@ frontier:
             )],
             created_at: Utc::now(),
             model: "test-model".into(),
+            provider_replay: None,
         }];
 
         let turns = extract_last_n_turns(&messages, 1);
@@ -3360,6 +5029,7 @@ frontier:
             )],
             created_at: Utc::now(),
             model: "test-model".into(),
+            provider_replay: None,
         }];
 
         assert_eq!(
@@ -3381,6 +5051,7 @@ frontier:
             )],
             created_at: Utc::now(),
             model: "test-model".into(),
+            provider_replay: None,
         }];
 
         assert_eq!(
@@ -3398,6 +5069,7 @@ frontier:
                 content: vec![SessionContentBlock::text("first")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 1,
@@ -3405,6 +5077,7 @@ frontier:
                 content: vec![SessionContentBlock::text("answer first")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 2,
@@ -3414,6 +5087,7 @@ frontier:
                 )],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
             SessionMessage {
                 index: 3,
@@ -3421,6 +5095,7 @@ frontier:
                 content: vec![SessionContentBlock::text("second")],
                 created_at: Utc::now(),
                 model: "test-model".into(),
+                provider_replay: None,
             },
         ];
 

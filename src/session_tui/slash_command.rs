@@ -9,12 +9,15 @@ use super::completion_menu::{render_completion_menu, CompletionMenuEntry, Comple
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashCommandAction {
+    Dream,
+    Claim,
     Compact,
     Copy,
     Exit,
     Help,
     Inbox,
     Mcp,
+    New,
     Ps,
     Resume,
     Skills,
@@ -30,6 +33,11 @@ struct SlashCommandSpec {
 
 const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
+        command: "/claim",
+        description: "查看和编辑本地 claims",
+        action: SlashCommandAction::Claim,
+    },
+    SlashCommandSpec {
         command: "/compact",
         description: "压缩当前 session 历史",
         action: SlashCommandAction::Compact,
@@ -38,6 +46,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         command: "/copy",
         description: "复制最后一条 Assistant 回复",
         action: SlashCommandAction::Copy,
+    },
+    SlashCommandSpec {
+        command: "/dream",
+        description: "后台整理当前 Agent 的 Claim",
+        action: SlashCommandAction::Dream,
     },
     SlashCommandSpec {
         command: "/exit",
@@ -51,13 +64,18 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         command: "/inbox",
-        description: "同步 maintainer inbox",
+        description: "同步并处理 inbox",
         action: SlashCommandAction::Inbox,
     },
     SlashCommandSpec {
         command: "/mcp",
         description: "查看 MCP servers 与 tools",
         action: SlashCommandAction::Mcp,
+    },
+    SlashCommandSpec {
+        command: "/new",
+        description: "创建并切换到新 session",
+        action: SlashCommandAction::New,
     },
     SlashCommandSpec {
         command: "/ps",
@@ -292,12 +310,15 @@ mod tests {
         assert_eq!(
             commands,
             vec![
+                "/claim",
                 "/compact",
                 "/copy",
+                "/dream",
                 "/exit",
                 "/help",
                 "/inbox",
                 "/mcp",
+                "/new",
                 "/ps",
                 "/resume",
                 "/skills",
@@ -319,12 +340,15 @@ mod tests {
             vec![
                 "/tui-smoke-test-with-tmux",
                 "/verify",
+                "/claim",
                 "/compact",
                 "/copy",
+                "/dream",
                 "/exit",
                 "/help",
                 "/inbox",
                 "/mcp",
+                "/new",
                 "/ps",
                 "/resume",
                 "/skills",
@@ -347,11 +371,13 @@ mod tests {
     fn skill_colliding_with_native_command_is_skipped() {
         let catalog = SlashCommandCatalog::with_skills([
             ("resume", "撞名 skill"),
+            ("new", "撞名 skill"),
             ("ps", "撞名 skill"),
             ("subagents", "撞名 skill"),
         ]);
         for (command, action) in [
             ("/resume", SlashCommandAction::Resume),
+            ("/new", SlashCommandAction::New),
             ("/ps", SlashCommandAction::Ps),
             ("/subagents", SlashCommandAction::Subagents),
         ] {
@@ -445,9 +471,14 @@ mod tests {
         assert!(text.contains("/verify"));
         assert!(!text.contains("/resume"));
 
-        // 选中第 7 项（/inbox）时窗口滚动，选中行加粗可见
-        for _ in 0..6 {
-            assert!(state.select_next(catalog.matching("/").len()));
+        // 选中 /inbox 时窗口滚动，选中行加粗可见
+        let entries = catalog.matching("/");
+        let inbox_index = entries
+            .iter()
+            .position(|entry| entry.command == "/inbox")
+            .unwrap();
+        for _ in 0..inbox_index {
+            assert!(state.select_next(entries.len()));
         }
         let lines = render_slash_menu(&catalog, "/", &state, 96);
         assert_eq!(

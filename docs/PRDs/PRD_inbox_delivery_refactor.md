@@ -2,6 +2,11 @@
 
 > 状态：已实现。本文描述 Maintainer 向 Agent 投递 inbox 消息的当前产品语义、可靠性边界与验收标准。
 
+> 后续范围说明（2026-09-03）：Inbox 第 1 至 6 类失败的统一降级、手动 `/inbox`
+> 在单人模式下处理本地 pending，以及无 active session 的启动恢复语义，由
+> `docs/PRDs/PRD_inbox_failure_and_startup_recovery.md` 扩展；本文的远端投递协议、
+> receipt ACK 与本地 done ACK 边界继续有效。
+
 ## 背景
 
 Maintainer 会通过 Policy Update 和 Claim Attribute Update 向 agent 下发团队侧变更。投递需要同时满足：
@@ -93,6 +98,14 @@ inbox_message:
 ```
 
 `inbox_message` 是创建 entry 时的完整快照。后续 policy 文件发生变化，不会改写旧 entry 的消息内容。
+
+### Sweep 通知去重（已实现）
+
+Sweep 创建的 targeted entry 额外保存 `sweep_items`，每项包含 `claim_id`、`effective_updated_at` 与 `suggested_status`。该信息属于 Maintainer 台账，不进入 Agent 拉取到的 `InboxMessage` 或内化 prompt。普通 Policy、人工属性建议和仲裁通知省略该字段。
+
+去重键由目标 Agent 与上述三个字段共同组成。检测重复与创建消息共用现有进程内锁和 outbox 文件锁；去重信息与消息快照一起原子落盘。已有记录无论是否 receipt ACK，都会阻止同一轮建议再次创建；未 ACK 消息继续沿用本文定义的稳定 ID 重投，ACK 后的本地重试继续由 Agent 负责。Claim 最近更新时间变化后重新按老化阈值计算，建议目标状态变化也属于不同建议。Sweep history 用于审计，去重只依赖持久 outbox。
+
+旧记录缺少 `sweep_items` 时按空列表读取，继续原有投递流程，不迁移历史积压；从升级后新建的 sweep 通知开始准确去重。相同团队存储上的 Maintainer 实例需统一升级，避免旧版本继续创建重复通知或重写记录时丢失新增字段。Outbox 保留的 sweep 信息也是持续去重的依据，不能仅因 receipt ACK 完成就删除这些记录。
 
 ### `offered_to`
 
@@ -260,8 +273,9 @@ Maintainer 只拥有前一种事实，不读取也不控制 agent 的本地 done
 
 ### 手动 `/inbox`
 
-- 在当前 open session 中立即运行一次团队 inbox 同步与本地处理。
-- 团队服务未配置时明确报错，并提示参考 `docs/config_parameters.md` 配置两个 endpoint。
+- 在当前 open session 中立即运行一次 inbox 同步与本地处理。
+- 团队模式先拉取远端消息再处理本地 pending；团队服务未配置时只处理本地 pending，
+  不发起网络请求。
 - 远端访问结果会更新本会话记录的 Maintainer/Router 最近连接状态。
 
 ## 失败与降级
