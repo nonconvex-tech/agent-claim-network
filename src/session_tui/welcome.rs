@@ -300,7 +300,8 @@ mod tests {
 
         assert_eq!(span_style(&lines[1], "Runtime Metadata"), blue_style());
         assert_eq!(span_style(&lines[1], "ACN 工作流"), accent_style());
-        assert_ne!(key_style().fg, surface_style().fg);
+        assert_eq!(key_style().fg, surface_style().fg);
+        assert!(key_style().add_modifier.contains(Modifier::BOLD));
         assert_ne!(key_style().fg, muted_style().fg);
 
         for (line_index, key, value) in [

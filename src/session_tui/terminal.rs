@@ -526,20 +526,23 @@ fn to_crossterm_color_with_capability(
 }
 
 fn terminal_supports_truecolor() -> bool {
-    let advertised = std::env::var("COLORTERM")
-        .ok()
-        .map(|value| value.to_ascii_lowercase())
+    terminal_supports_truecolor_with_env(
+        std::env::var("COLORTERM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    )
+}
+
+fn terminal_supports_truecolor_with_env(colorterm: Option<&str>, term: Option<&str>) -> bool {
+    let advertised = colorterm
+        .map(str::to_ascii_lowercase)
         .is_some_and(|value| matches!(value.as_str(), "truecolor" | "24bit"));
     if advertised {
         return true;
     }
 
-    std::env::var("TERM")
-        .ok()
-        .map(|value| value.to_ascii_lowercase())
-        .is_some_and(|value| {
-            value.contains("direct") || value.contains("truecolor") || value.contains("24bit")
-        })
+    term.map(str::to_ascii_lowercase).is_some_and(|value| {
+        value.contains("direct") || value.contains("truecolor") || value.contains("24bit")
+    })
 }
 
 fn rgb_to_ansi256(red: u8, green: u8, blue: u8) -> u8 {
@@ -917,9 +920,10 @@ mod tests {
         clear_screen_with_surface_background, coalesce_paste_burst, commit_frame,
         live_region_cursor_visual_row, live_region_visual_height, printed_line_width,
         render_synchronized_frame, rgb_to_ansi256, set_surface_background, terminal_safe_content,
-        terminal_supports_truecolor, tmux_should_enable_modify_other_keys_for,
-        to_crossterm_color_with_capability, trailing_space_trimmed_spans, visual_rows_for_width,
-        write_line, DisableModifyOtherKeys, EnableModifyOtherKeys,
+        terminal_supports_truecolor, terminal_supports_truecolor_with_env,
+        tmux_should_enable_modify_other_keys_for, to_crossterm_color_with_capability,
+        trailing_space_trimmed_spans, visual_rows_for_width, write_line, DisableModifyOtherKeys,
+        EnableModifyOtherKeys,
     };
     use crate::session_tui::theme::{DIFF_ADDED_BG, DIFF_REMOVED_BG};
 
@@ -1069,6 +1073,24 @@ mod tests {
         assert_eq!(rgb_to_ansi256(0, 0, 0), 16);
         assert_eq!(rgb_to_ansi256(255, 255, 255), 231);
         assert_eq!(rgb_to_ansi256(128, 128, 128), 244);
+    }
+
+    #[test]
+    fn truecolor_detection_honors_advertised_terminal_capabilities() {
+        assert!(terminal_supports_truecolor_with_env(
+            Some("truecolor"),
+            None
+        ));
+        assert!(terminal_supports_truecolor_with_env(Some("24BIT"), None));
+        assert!(terminal_supports_truecolor_with_env(
+            None,
+            Some("xterm-direct")
+        ));
+        assert!(!terminal_supports_truecolor_with_env(
+            Some("false"),
+            Some("xterm-256color")
+        ));
+        assert!(!terminal_supports_truecolor_with_env(None, None));
     }
 
     #[test]

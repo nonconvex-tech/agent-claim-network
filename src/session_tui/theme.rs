@@ -7,8 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 
 pub(super) const SURFACE_BG: Color = Color::Reset;
-pub(super) const SURFACE_FG: Color = Color::Rgb(35, 35, 33);
-pub(super) const KEY_FG: Color = Color::Rgb(72, 68, 64);
+pub(super) const SURFACE_FG: Color = Color::Reset;
 pub(super) const MUTED_FG: Color = Color::Rgb(101, 96, 91);
 pub(super) const BORDER_FG: Color = Color::Rgb(206, 122, 88);
 pub(super) const BLUE_FG: Color = Color::Rgb(53, 113, 177);
@@ -31,7 +30,7 @@ pub(super) fn muted_style() -> Style {
 }
 
 pub(super) fn key_style() -> Style {
-    surface_style().fg(KEY_FG).add_modifier(Modifier::BOLD)
+    surface_style().add_modifier(Modifier::BOLD)
 }
 
 pub(super) fn accent_style() -> Style {
@@ -53,4 +52,17 @@ pub(super) fn diff_removed_style() -> Style {
 pub(super) fn apply_surface_style(mut line: Line<'static>) -> Line<'static> {
     line.style = surface_style().patch(line.style);
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_and_key_text_follow_terminal_default_foreground() {
+        assert_eq!(surface_style().fg, Some(Color::Reset));
+        assert_eq!(surface_style().bg, Some(Color::Reset));
+        assert_eq!(key_style().fg, Some(Color::Reset));
+        assert!(key_style().add_modifier.contains(Modifier::BOLD));
+    }
 }
